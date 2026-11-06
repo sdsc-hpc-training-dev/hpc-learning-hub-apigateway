@@ -42,17 +42,6 @@ export class AccountsRepository implements OnModuleInit {
     browserBindingHash: string,
     attempt: LoginAttempt,
   ): Promise<void> {
-    // Cleanup releases row locks before the per-browser transaction starts.
-    await this.database.query(`
-        WITH cleanup AS MATERIALIZED (
-          SELECT pg_try_advisory_xact_lock(19642, 1) AS acquired
-        )
-        DELETE FROM public.oidc_login_transactions WHERE state_hash IN (
-          SELECT state_hash FROM public.oidc_login_transactions CROSS JOIN cleanup
-          WHERE cleanup.acquired AND expires_at <= statement_timestamp()
-          ORDER BY expires_at LIMIT 100
-        )
-    `);
     await this.database.transaction('READ COMMITTED', async (db) => {
       await lockBrowser(db, browserBindingHash);
       await db.query(
@@ -64,6 +53,18 @@ export class AccountsRepository implements OnModuleInit {
         [stateHash, browserBindingHash, attempt.nonce, attempt.pkceVerifier],
       );
     });
+    // Register before unrelated I/O so logout can cancel this attempt while
+    // cleanup or the provider is still pending. Cleanup takes no browser lock.
+    await this.database.query(`
+        WITH cleanup AS MATERIALIZED (
+          SELECT pg_try_advisory_xact_lock(19642, 1) AS acquired
+        )
+        DELETE FROM public.oidc_login_transactions WHERE state_hash IN (
+          SELECT state_hash FROM public.oidc_login_transactions CROSS JOIN cleanup
+          WHERE cleanup.acquired AND expires_at <= statement_timestamp()
+          ORDER BY expires_at LIMIT 100
+        )
+    `);
   }
 
   async consumeAttempt(
