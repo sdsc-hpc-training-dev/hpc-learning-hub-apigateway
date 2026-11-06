@@ -32,7 +32,17 @@ const runtimeAcl = `
   SET search_path = pg_catalog
   AS $check$
     WITH expected(relation, table_acl, select_columns, insert_columns, update_columns) AS (
-      VALUES
+      SELECT relation, '{SELECT}'::text[], '{}'::text[], '{}'::text[], '{}'::text[]
+      FROM unnest(ARRAY[
+        'catalog_snapshots', 'training_materials', 'people', 'content_resources',
+        'content_resource_files', 'event_editions', 'event_series',
+        'event_series_editions', 'event_series_aliases', 'event_materials',
+        'material_instructors', 'material_resources', 'material_topics',
+        'material_tools', 'material_systems', 'topics', 'tools', 'systems',
+        'topic_aliases', 'tool_aliases', 'system_aliases',
+        'curated_learning_paths', 'curated_path_items'
+      ]) AS relation
+      UNION ALL VALUES
         ('users', '{}'::text[], '{id,username,email,role}'::text[], '{username}'::text[], '{}'::text[]),
         ('auth_identities', '{}', '{issuer,subject,user_id}', '{issuer,subject,user_id}', '{}'),
         ('oidc_login_transactions', '{DELETE}',

@@ -84,16 +84,16 @@ export class AccountsController {
       const pkceVerifier = randomToken();
       const browserBinding =
         readTokenCookie(request, loginCookieName()) ?? randomToken();
-      const url = await this.cilogon.buildLoginUrl({
-        state,
-        nonce,
-        pkceVerifier,
-      });
       await this.accounts.startAttempt(
         tokenHash(state),
         tokenHash(browserBinding),
         { nonce, pkceVerifier },
       );
+      const url = await this.cilogon.buildLoginUrl({
+        state,
+        nonce,
+        pkceVerifier,
+      });
       response.cookie(loginCookieName(), browserBinding, {
         ...sessionCookieClearOptions(),
         // Keep cancellation possible until any session minted by this attempt expires.

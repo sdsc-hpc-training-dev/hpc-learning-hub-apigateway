@@ -184,6 +184,20 @@ describe('pilot login and callback', () => {
     expect(store.startAttempt).not.toHaveBeenCalled();
   });
 
+  it('registers the cancellable login before calling the provider', async () => {
+    const { controller, oidc, store } = setup();
+    const http = fixture({ headers: { cookie: `__Host-oidc-login=${binding}` } });
+    await controller.login(http.request, http.res);
+    expect(store.startAttempt).toHaveBeenCalledWith(
+      expect.any(String),
+      tokenHash(binding),
+      expect.any(Object),
+    );
+    expect(store.startAttempt.mock.invocationCallOrder[0]).toBeLessThan(
+      oidc.buildLoginUrl.mock.invocationCallOrder[0]!,
+    );
+  });
+
   it('bounds login work and fails closed during provider outage', async () => {
     const { controller, oidc, store } = setup();
     const http = fixture();
@@ -200,7 +214,7 @@ describe('pilot login and callback', () => {
       303,
       '/account?status=unavailable',
     );
-    expect(store.startAttempt).toHaveBeenCalledTimes(119);
+    expect(store.startAttempt).toHaveBeenCalledTimes(120);
     expect(http.response.cookie).toHaveBeenCalledTimes(119);
   });
 
