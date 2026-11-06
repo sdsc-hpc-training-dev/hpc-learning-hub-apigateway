@@ -121,11 +121,10 @@ run('CILogon pilot with the restricted database login', () => {
             { iss: cilogonIssuer, sub },
             {
               sub,
-              idp: 'urn:mace:incommon:ucsd.edu',
-              affiliation:
-                code === 'alum'
-                  ? 'alum@ucsd.edu'
-                  : 'staff@ucsd.edu;member@ucsd.edu',
+              idp:
+                code === 'other-idp'
+                  ? 'http://google.com/accounts/o8/id'
+                  : 'urn:mace:incommon:ucsd.edu',
             },
           );
           if (pauseExchange?.code === code) {
@@ -443,7 +442,7 @@ run('CILogon pilot with the restricted database login', () => {
 
   it('binds state to the initiating browser and denies replay, ineligible identity, and outages safely', async () => {
     await api().head(`${prefix}/auth/cilogon/login`).expect(404);
-    const attempt = await start('alum');
+    const attempt = await start('other-idp');
     await api()
       .get(attempt.url)
       .expect('Location', '/account?status=denied')
@@ -453,7 +452,7 @@ run('CILogon pilot with the restricted database login', () => {
       .set('Cookie', attempt.binding)
       .expect('Location', '/account?status=denied')
       .expect(303);
-    expect(denied.text).not.toContain('alum');
+    expect(denied.text).not.toContain('other-idp');
     expect(denied.headers['set-cookie']).toBeUndefined();
     const replay = await api()
       .get(attempt.url)
@@ -468,7 +467,7 @@ run('CILogon pilot with the restricted database login', () => {
       .expect(303);
     const accounts = (await owner.query(
       'SELECT user_id FROM public.auth_identities WHERE subject = ANY($1::text[])',
-      [[`${identity}/alum`, `${identity}/outage`]],
+      [[`${identity}/other-idp`, `${identity}/outage`]],
     )) as { rows: unknown[] };
     expect(accounts.rows).toHaveLength(0);
   });
@@ -777,6 +776,13 @@ run('CILogon pilot with the restricted database login', () => {
     expect((await session(sessionCookie)).revoked_at).toBeNull();
     expect(cli('LEARNER').status).toBe(0);
     await api().get(`${prefix}/me`).set('Cookie', sessionCookie).expect(401);
+    const attempt = await start('operator-target');
+    const denied = await api()
+      .get(attempt.url)
+      .set('Cookie', attempt.binding)
+      .expect('Location', '/account?status=denied')
+      .expect(303);
+    expect(denied.headers['set-cookie']).toBeUndefined();
     const audit = (await owner.query(
       `
       SELECT previous_role, new_role, ticket, operator_login FROM public.account_role_audit WHERE target_user_id = $1

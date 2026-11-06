@@ -37,11 +37,12 @@
   absolute expiry. Requests authorized before a deadline/revocation may finish;
   a failed post-handler touch does not roll back a committed learner write.
 - Eligibility uses a signature-checked CILogon ID token and TLS UserInfo whose
-  subject matches the token. Only the exact UCSD IdP and an eligible
-  `@ucsd.edu` affiliation are accepted. Request only
+  subject matches the token. Only the exact UCSD IdP is accepted; affiliation
+  and email claims do not affect eligibility. Request only
   `openid org.cilogon.userinfo`. New accounts are linked by issuer and subject
-  only, with opaque usernames and null email. Legacy password accounts are
-  never auto-linked, even if an email matches.
+  only, with opaque usernames, null email, and the database's LEARNER default.
+  Legacy password accounts are never auto-linked, even if an email matches.
+  The pilot cannot issue or use sessions for elevated roles.
 - Account responses are no-store and no-referrer. Disable/redact proxy,
   application, and tracing logs for callback query strings, Cookie/Set-Cookie,
   authorization headers and SQL parameters. Never log provider errors or

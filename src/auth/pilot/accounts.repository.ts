@@ -143,12 +143,13 @@ export class AccountsRepository implements OnModuleInit {
         WITH timing AS (SELECT clock_timestamp() AS ts)
         INSERT INTO public.auth_sessions
           (user_id, token_hash, expires_at, idle_expires_at, last_seen_at, browser_binding_hash)
-        SELECT $1, $2, ts + interval '24 hours', ts + interval '2 hours', ts, $3 FROM timing
+        SELECT u.id, $2, ts + interval '24 hours', ts + interval '2 hours', ts, $3
+        FROM timing CROSS JOIN public.users u WHERE u.id = $1 AND u.role = 'LEARNER'
         RETURNING expires_at
       `,
         [userId, tokenHash, browserBindingHash],
       );
-      return sessions[0]!.expires_at;
+      return sessions[0]?.expires_at;
     });
   }
 
@@ -158,7 +159,7 @@ export class AccountsRepository implements OnModuleInit {
       SELECT u.id, u.username, u.email, u.role, s.id AS "sessionContext",
         s.browser_binding_hash AS "browserBindingHash"
       FROM public.auth_sessions s JOIN public.users u ON u.id = s.user_id
-      WHERE s.token_hash = $1 AND s.revoked_at IS NULL
+      WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND u.role = 'LEARNER'
         AND s.expires_at > statement_timestamp() AND s.idle_expires_at > statement_timestamp()
     `,
       [tokenHash],

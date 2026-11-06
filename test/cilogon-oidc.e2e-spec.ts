@@ -95,10 +95,14 @@ function mockProvider(change: string) {
         );
         return Response.json({
           sub: change === 'userinfo-subject' ? 'wrong-subject' : subject,
-          idp: 'urn:mace:incommon:ucsd.edu',
-          ...(change === 'missing-affiliation'
+          ...(change === 'userinfo-no-idp'
             ? {}
-            : { affiliation: 'staff@ucsd.edu;member@ucsd.edu' }),
+            : {
+                idp:
+                  change === 'userinfo-other-idp'
+                    ? 'http://google.com/accounts/o8/id'
+                    : 'urn:mace:incommon:ucsd.edu',
+              }),
         });
       default:
         throw new Error('Unexpected fake endpoint');
@@ -131,7 +135,7 @@ run('real OIDC client with a locally signed fake provider', () => {
     return new URL(`${redirectUri}?code=local-code&state=${state}`);
   }
 
-  it('uses minimum scopes, sends S256, and verifies claims and subject-bound UserInfo', async () => {
+  it('accepts verified UCSD UserInfo without affiliation, with S256 and subject binding', async () => {
     const { calls } = mockProvider('valid');
     const service = new CilogonClientService(new BrowserPolicy());
     const url = await service.buildLoginUrl(input);
@@ -166,7 +170,8 @@ run('real OIDC client with a locally signed fake provider', () => {
     'expired',
     'signature',
     'userinfo-subject',
-    'missing-affiliation',
+    'userinfo-no-idp',
+    'userinfo-other-idp',
   ])('fails closed for invalid %s', async (change) => {
     const { calls } = mockProvider(change);
     const service = new CilogonClientService(new BrowserPolicy());
@@ -177,7 +182,7 @@ run('real OIDC client with a locally signed fake provider', () => {
       ),
     ).rejects.toMatchObject({ status: 401 });
     if (change === 'state') expect(calls).not.toContain('/token');
-    if (!change.startsWith('userinfo') && change !== 'missing-affiliation') {
+    if (!change.startsWith('userinfo')) {
       expect(calls).not.toContain('/userinfo');
     }
   });

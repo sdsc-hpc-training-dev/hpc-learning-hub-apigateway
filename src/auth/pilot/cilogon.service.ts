@@ -4,30 +4,6 @@ import { BrowserPolicy } from './browser-policy';
 
 export const cilogonIssuer = 'https://cilogon.org';
 const ucsdIdp = 'urn:mace:incommon:ucsd.edu';
-const eligibleAffiliation =
-  /^(student|faculty|staff|employee|member)@ucsd\.edu$/;
-
-function isScopedAffiliation(value: string): boolean {
-  const [role, domain, extra] = value.split('@');
-  if (
-    !role ||
-    !domain ||
-    extra !== undefined ||
-    !/^[a-zA-Z][a-zA-Z0-9-]*$/.test(role)
-  ) {
-    return false;
-  }
-  const labels = domain.split('.');
-  return (
-    labels.length > 1 &&
-    labels.every(
-      (label) =>
-        /^[A-Za-z0-9-]{1,63}$/.test(label) &&
-        !label.startsWith('-') &&
-        !label.endsWith('-'),
-    )
-  );
-}
 
 interface LoginParameters {
   state: string;
@@ -46,7 +22,6 @@ export function requireUcsdIdentity(
     iss?: unknown;
     sub?: unknown;
     idp?: unknown;
-    affiliation?: unknown;
   },
 ): PilotIdentity {
   if (
@@ -55,16 +30,7 @@ export function requireUcsdIdentity(
     !/^[\x21-\x7e]{1,255}$/.test(claims.sub) ||
     profile.sub !== claims.sub ||
     (profile.iss !== undefined && profile.iss !== claims.iss) ||
-    profile.idp !== ucsdIdp ||
-    typeof profile.affiliation !== 'string' ||
-    profile.affiliation.length > 2048
-  )
-    throw new UnauthorizedException();
-
-  const scopes = profile.affiliation.split(';').map((value) => value.trim());
-  if (
-    !scopes.every(isScopedAffiliation) ||
-    !scopes.some((value) => eligibleAffiliation.test(value))
+    profile.idp !== ucsdIdp
   )
     throw new UnauthorizedException();
 

@@ -3,68 +3,45 @@ import { cilogonIssuer, requireUcsdIdentity } from './cilogon.service';
 
 const claims = { iss: cilogonIssuer, sub: 'local-subject' };
 const profile = { sub: claims.sub, idp: 'urn:mace:incommon:ucsd.edu' };
+const identity = { issuer: cilogonIssuer, subject: claims.sub };
 
-it.each(['student', 'faculty', 'staff', 'employee', 'member'])(
-  'accepts the exact UCSD %s affiliation in a semicolon list',
-  (role) => {
-    expect(
-      requireUcsdIdentity(claims, {
-        ...profile,
-        affiliation: `alum@other.edu; ${role}@ucsd.edu`,
-      }),
-    ).toEqual({ issuer: cilogonIssuer, subject: claims.sub });
+it('accepts verified UCSD SSO without an affiliation or email claim', () => {
+  expect(requireUcsdIdentity(claims, profile)).toEqual(identity);
+});
+
+it.each(['affiliate@ucsd.edu', 'alum@ucsd.edu', 'member@other.edu'])(
+  'ignores the optional affiliation claim %p',
+  (affiliation) => {
+    const withAffiliation = { ...profile, affiliation };
+    expect(requireUcsdIdentity(claims, withAffiliation)).toEqual(identity);
   },
 );
 
 it.each([
   undefined,
-  null,
-  '',
-  ['staff@ucsd.edu'],
-  'alum@ucsd.edu',
-  'staff',
-  'staff@UCSD.edu',
-  'staff@ucsd.edu.example',
-  'staff@example.ucsd.edu',
-  'staff@ucsd.edu,member@ucsd.edu',
-  'staff@ucsd.edu;;member@ucsd.edu',
-  'member@ucsd.edu;invalid',
-  'member@ucsd.edu;staff@',
-  'member@ucsd.edu;@other.edu',
-  'member@ucsd.edu;staff@other@edu',
-  'member@ucsd.edu;1staff@other.edu',
-  'member@ucsd.edu;staff@localhost',
-  'member@ucsd.edu;staff@other..edu',
-  'member@ucsd.edu;staff@-other.edu',
-  'member@ucsd.edu;staff@other-.edu',
-  'x'.repeat(2049),
+  'urn:mace:incommon:ucsd.edu.evil',
+  'http://google.com/accounts/o8/id',
 ])(
-  'denies missing, malformed, or out-of-scope affiliation %p',
-  (affiliation) => {
-    expect(() =>
-      requireUcsdIdentity(claims, { ...profile, affiliation }),
-    ).toThrow(UnauthorizedException);
+  'denies another or missing IdP even with a UCSD email address: %p',
+  (idp) => {
+    const untrustedProfile = { ...profile, idp, email: 'learner@ucsd.edu' };
+    expect(() => requireUcsdIdentity(claims, untrustedProfile)).toThrow(
+      UnauthorizedException,
+    );
   },
 );
 
-it('requires the exact issuer, subject binding, and IdP even with a valid affiliation', () => {
-  const eligible = { ...profile, affiliation: 'member@ucsd.edu' };
+it('requires the exact CILogon issuer and subject binding', () => {
   expect(() =>
-    requireUcsdIdentity({ ...claims, iss: `${cilogonIssuer}/` }, eligible),
+    requireUcsdIdentity({ ...claims, iss: `${cilogonIssuer}/` }, profile),
   ).toThrow(UnauthorizedException);
-  expect(() => requireUcsdIdentity({ ...claims, sub: '' }, eligible)).toThrow(
+  expect(() => requireUcsdIdentity({ ...claims, sub: '' }, profile)).toThrow(
     UnauthorizedException,
   );
   expect(() =>
-    requireUcsdIdentity(claims, { ...eligible, sub: 'another' }),
+    requireUcsdIdentity(claims, { ...profile, sub: 'another' }),
   ).toThrow(UnauthorizedException);
   expect(() =>
-    requireUcsdIdentity(claims, { ...eligible, idp: undefined }),
-  ).toThrow(UnauthorizedException);
-  expect(() =>
-    requireUcsdIdentity(claims, { ...eligible, idp: `${profile.idp}.evil` }),
-  ).toThrow(UnauthorizedException);
-  expect(() =>
-    requireUcsdIdentity(claims, { ...eligible, iss: 'https://evil.test' }),
+    requireUcsdIdentity(claims, { ...profile, iss: 'https://evil.test' }),
   ).toThrow(UnauthorizedException);
 });
