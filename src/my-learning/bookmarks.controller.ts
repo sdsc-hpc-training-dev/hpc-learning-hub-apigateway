@@ -8,16 +8,19 @@ import {
   Param,
   Post,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { CurrentUserIdentity } from '../auth/decorators/current-user.decorator';
-import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
+import { PilotSessionGuard } from '../auth/pilot/pilot-session.guard';
+import { LearnerActivityInterceptor } from '../auth/pilot/learner-activity.interceptor';
 import { AddBookmarkDto } from './dto/add-bookmark.dto';
 import { BookmarkResponseDto } from './dto/bookmark-response.dto';
 import { MyLearningService } from './my-learning.service';
 
 @Controller('me/bookmarks')
-@UseGuards(SessionAuthGuard)
+@UseGuards(PilotSessionGuard)
+@UseInterceptors(LearnerActivityInterceptor)
 export class BookmarksController {
   constructor(private readonly myLearningService: MyLearningService) {}
 

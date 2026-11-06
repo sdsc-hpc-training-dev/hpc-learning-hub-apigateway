@@ -10,17 +10,20 @@ import {
   Patch,
   Post,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { CreatePersonalLearningPathDto } from './dto/create-personal-learning-path.dto';
 import { UpdatePersonalLearningPathDto } from './dto/update-personal-learning-path.dto';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { CurrentUserIdentity } from '../auth/decorators/current-user.decorator';
-import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
+import { PilotSessionGuard } from '../auth/pilot/pilot-session.guard';
+import { LearnerActivityInterceptor } from '../auth/pilot/learner-activity.interceptor';
 import { PersonalLearningPathResponseDto } from './dto/personal-learning-path-response.dto';
 import { MyLearningService } from './my-learning.service';
 
 @Controller('me/learning-paths')
-@UseGuards(SessionAuthGuard)
+@UseGuards(PilotSessionGuard)
+@UseInterceptors(LearnerActivityInterceptor)
 export class MyLearningController {
   constructor(private readonly myLearningService: MyLearningService) {}
 

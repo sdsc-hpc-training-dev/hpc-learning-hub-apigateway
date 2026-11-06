@@ -24,6 +24,9 @@ export class AuthSession {
   @Column('timestamptz', { name: 'expires_at' })
   expiresAt!: Date;
 
+  @Column('timestamptz', { name: 'idle_expires_at', nullable: true })
+  idleExpiresAt!: Date | null;
+
   @Column('timestamptz', { name: 'last_seen_at', nullable: true })
   lastSeenAt!: Date | null;
 

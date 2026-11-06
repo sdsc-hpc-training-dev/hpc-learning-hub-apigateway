@@ -1,0 +1,181 @@
+import {
+  Controller,
+  Get,
+  HttpCode,
+  NotFoundException,
+  Post,
+  Req,
+  Res,
+  UnauthorizedException,
+  UseGuards,
+} from '@nestjs/common';
+import type { Request, Response } from 'express';
+import type { UserResponseDto } from '../../users/dto/user-response.dto';
+import {
+  sessionCookieClearOptions,
+  sessionCookieName,
+  sessionCookieOptions,
+} from '../session-cookie';
+import { AccountsRepository } from './accounts.repository';
+import {
+  BrowserPolicy,
+  isOpaqueToken,
+  loginCookieName,
+  protectAccountResponse,
+  randomToken,
+  readSessionHash,
+  readTokenCookie,
+  tokenHash,
+} from './browser-policy';
+import { CilogonClientService } from './cilogon.service';
+import { type PilotRequest, PilotSessionGuard } from './pilot-session.guard';
+
+class RequestBudget {
+  private remaining = 0;
+  private resetAt = 0;
+
+  constructor(private readonly perMinute: number) {}
+
+  take(): boolean {
+    if (Date.now() >= this.resetAt) {
+      this.resetAt = Date.now() + 60_000;
+      this.remaining = this.perMinute;
+    }
+    if (this.remaining === 0) return false;
+    this.remaining--;
+    return true;
+  }
+}
+
+@Controller()
+export class AccountsController {
+  // Fixed-memory backstop per process; the public edge also needs client-based limits.
+  private readonly loginBudget = new RequestBudget(120);
+  private readonly callbackBudget = new RequestBudget(240);
+
+  constructor(
+    private readonly accounts: AccountsRepository,
+    private readonly browser: BrowserPolicy,
+    private readonly cilogon: CilogonClientService,
+  ) {}
+
+  @Get('auth/cilogon/login')
+  async login(
+    @Req() request: Request,
+    @Res() response: Response,
+  ): Promise<void> {
+    protectAccountResponse(response);
+    if (request.method !== 'GET') throw new NotFoundException();
+    const fetchSite = request.get('Sec-Fetch-Site');
+    if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) {
+      response.redirect(303, '/account?status=denied');
+      return;
+    }
+    if (!this.loginBudget.take()) {
+      response.redirect(303, '/account?status=unavailable');
+      return;
+    }
+    try {
+      const state = randomToken();
+      const nonce = randomToken();
+      const pkceVerifier = randomToken();
+      const browserBinding = randomToken();
+      const url = await this.cilogon.buildLoginUrl({
+        state,
+        nonce,
+        pkceVerifier,
+      });
+      await this.accounts.startAttempt(
+        tokenHash(state),
+        tokenHash(browserBinding),
+        { nonce, pkceVerifier },
+      );
+      response.cookie(loginCookieName(), browserBinding, {
+        ...sessionCookieClearOptions(),
+        maxAge: 600_000,
+      });
+      response.redirect(303, url.href);
+    } catch {
+      response.redirect(303, '/account?status=unavailable');
+    }
+  }
+
+  @Get('auth/cilogon/callback')
+  async callback(
+    @Req() request: Request,
+    @Res() response: Response,
+  ): Promise<void> {
+    protectAccountResponse(response);
+    if (request.method !== 'GET') throw new NotFoundException();
+    try {
+      const callback = this.browser.callbackUrl();
+      const queryIndex = request.originalUrl.indexOf('?');
+      if (queryIndex < 0 || request.originalUrl.length > 4096)
+        throw new UnauthorizedException();
+      callback.search = request.originalUrl.slice(queryIndex);
+      const states = callback.searchParams.getAll('state');
+      const state = states[0];
+      const browserBinding = readTokenCookie(request, loginCookieName());
+      if (states.length !== 1 || !isOpaqueToken(state) || !browserBinding) {
+        throw new UnauthorizedException();
+      }
+      if (!this.callbackBudget.take()) {
+        response.redirect(303, '/account?status=unavailable');
+        return;
+      }
+      const attempt = await this.accounts.consumeAttempt(
+        tokenHash(state),
+        tokenHash(browserBinding),
+      );
+      if (!attempt) throw new UnauthorizedException();
+      response.clearCookie(loginCookieName(), sessionCookieClearOptions());
+
+      const codes = callback.searchParams.getAll('code');
+      if (
+        callback.searchParams.has('error') ||
+        codes.length !== 1 ||
+        !/^[\x21-\x7e]{1,2048}$/.test(codes[0] ?? '')
+      ) {
+        throw new UnauthorizedException();
+      }
+      const identity = await this.cilogon.exchangeCode(callback, {
+        ...attempt,
+        state,
+      });
+      const token = randomToken();
+      const expiresAt = await this.accounts.establishSession(
+        identity,
+        tokenHash(token),
+      );
+      response.cookie(
+        sessionCookieName(),
+        token,
+        sessionCookieOptions(expiresAt),
+      );
+      response.redirect(303, '/my-learning');
+    } catch (error) {
+      const status =
+        error instanceof UnauthorizedException ? 'denied' : 'unavailable';
+      response.redirect(303, `/account?status=${status}`);
+    }
+  }
+
+  @Post('auth/logout')
+  @HttpCode(204)
+  async logout(
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    protectAccountResponse(response);
+    this.browser.assertMutationOrigin(request);
+    const hash = readSessionHash(request);
+    if (hash) await this.accounts.revokeSession(hash);
+    response.clearCookie(sessionCookieName(), sessionCookieClearOptions());
+  }
+
+  @Get('me')
+  @UseGuards(PilotSessionGuard)
+  me(@Req() request: PilotRequest): UserResponseDto {
+    return request.pilotSession!.user;
+  }
+}

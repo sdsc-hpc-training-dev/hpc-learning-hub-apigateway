@@ -123,53 +123,7 @@ docker compose exec -T postgres sh -c \
 Run the `pg_restore --list` validation command above before committing the
 replacement snapshot.
 
-### 5. Start Mailpit for local email testing
-
-The login endpoint sends verification codes over SMTP. Mailpit captures these
-messages so you can test login without delivering email to a real inbox.
-The current Compose file contains only PostgreSQL; start Mailpit separately:
-
-```bash
-docker run -d \
-  --name learning-hub-mailpit \
-  -p 127.0.0.1:1025:1025 \
-  -p 127.0.0.1:8025:8025 \
-  axllent/mailpit
-```
-
-Open [the Mailpit inbox](http://localhost:8025) to read the login codes. SMTP
-listens on port `1025`, matching the API's defaults. These ports follow the
-[Mailpit Docker documentation](https://mailpit.axllent.org/docs/install/docker/).
-If the named container already exists, use `docker start learning-hub-mailpit`.
-
-You can set the email settings explicitly in `.env`:
-
-```dotenv
-SMTP_HOST=localhost
-SMTP_PORT=1025
-AUTH_EMAIL_FROM=HPC Learning Hub <auth@example.org>
-```
-
-Restart NestJS after changing `.env`. The current email service uses SMTP;
-`RESEND_API_KEY` is not read. These settings are for the API running on your host.
-Mailpit captures messages locally; it does not forward them to recipients.
-
-### Seed an administrator
-
-After applying migrations, set `ADMIN_EMAIL`, `ADMIN_USERNAME`, and `ADMIN_PASS`
-in `.env`. The password must contain 15–128 characters; replace the short
-example password before running the seed.
-
-```bash
-npx ts-node src/database/seed/seed-admin-account.ts
-```
-
-The script normalizes the email and username, hashes the password with scrypt,
-and creates or updates the account by email. Rerunning it resets that account's
-password and assigns `ADMIN`. Run the script directly: the current `seed:admin`
-npm command points to the curated learning path seed.
-
-### 6. Start NestJS
+### 5. Start NestJS
 
 ```bash
 npm run start:dev
@@ -214,74 +168,24 @@ GET /api/v1/learning-paths/:pathId
 `eventEdition`, `instructor`, `resourceType`, `page`, and `pageSize` query
 parameters. Relationship filters use canonical IDs.
 
-### Authentication and users
+### CILogon accounts
 
-| Endpoint                           | Access        | Description                                                |
-| ---------------------------------- | ------------- | ---------------------------------------------------------- |
-| `POST /api/v1/users`               | Public        | Register a learner; returns `201` with an account summary. |
-| `POST /api/v1/auth/login`          | Public        | Check credentials and email a code; returns `202`.         |
-| `POST /api/v1/auth/verify-login`   | Public        | Verify the code and set a session cookie; returns `204`.   |
-| `POST /api/v1/auth/logout`         | Authenticated | Revoke the current session and clear its cookie; `204`.    |
-| `GET /api/v1/me`                   | Authenticated | Return the current account and role; `200`.                |
-| `GET /api/v1/users`                | `ADMIN`       | List account summaries; `200`.                             |
-| `PATCH /api/v1/users/:userId/role` | `ADMIN`       | Assign `LEARNER`, `MAINTAINER`, or `ADMIN`; `200`.         |
+Account routes are disabled by default. Each app opts in at server startup with
+`ENABLE_ACCOUNTS=true`. Legacy registration, password login, admin routes, and
+AIDA are not mounted. See the [pilot runbook](docs/operations/cilogon-pilot.md)
+for configuration, database grants, and local acceptance.
 
-Account summaries contain only `id`, `email`, `username`, and `role`. Registration
-accepts `email`, `username`, and `password`; clients cannot assign a role.
-Usernames contain 3–50 letters, digits, or underscores, and passwords contain
-15–128 characters. Email and username identities are normalized to lowercase.
+| Endpoint                            | Description                                                      |
+| ----------------------------------- | ---------------------------------------------------------------- |
+| `GET /api/v1/auth/cilogon/login`    | Start a same-origin browser sign-in and redirect to CILogon.     |
+| `GET /api/v1/auth/cilogon/callback` | Finish sign-in; redirect to `/my-learning` or a sanitized error. |
+| `POST /api/v1/auth/logout`          | Revoke the session and clear the cookie; idempotent `204`.       |
+| `GET /api/v1/me`                    | Return `id`, `username`, nullable `email`, and `role`, or `401`. |
 
-Login accepts `emailOrUsername` and `password`. It returns a `challengeId` and
-`expiresAt`, but does not establish a session. Verification accepts that
-`challengeId` and the six-digit `code` from Mailpit. Codes expire after ten
-minutes, allow at most five incorrect attempts, and can be used only once.
-An SMTP delivery failure returns `503`.
-
-Sessions expire after 24 hours. The cookie is named `session` in development
-and `__Host-session` when `NODE_ENV=production`. Both use HttpOnly,
-SameSite=Lax, and path `/`; production also sets Secure and requires HTTPS.
-The database stores token hashes, and the raw token is never returned in JSON.
-Browser requests must include the cookie; curl can preserve it with `-c` and `-b`.
-
-To change a user's role, send `{ "role": "MAINTAINER" }` to the role endpoint.
-Missing sessions return `401`, authenticated non-admins return `403`, invalid
-input returns `400`, and missing target users return `404`. Demoting the final
-administrator returns `409`. Role changes take effect on the next request using
-existing sessions. Concurrent role changes are serialized in a transaction to
-preserve the final administrator.
-
-### Test email login
-
-With Mailpit and NestJS running, register a learner and request a login code:
-
-```bash
-curl -X POST http://localhost:3000/api/v1/users \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"learner@example.org","username":"learner","password":"long passphrase here"}'
-
-curl -X POST http://localhost:3000/api/v1/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"emailOrUsername":"learner","password":"long passphrase here"}'
-```
-
-For an existing account, start with login. Copy `challengeId` from its response
-and read the code at [http://localhost:8025](http://localhost:8025). Replace the
-placeholder values below, verify the code, and use the saved cookie:
-
-```bash
-curl -c /tmp/learning-hub-cookies.txt \
-  -X POST http://localhost:3000/api/v1/auth/verify-login \
-  -H 'Content-Type: application/json' \
-  -d '{"challengeId":"replace-with-challenge-id","code":"123456"}'
-
-curl -b /tmp/learning-hub-cookies.txt http://localhost:3000/api/v1/me
-
-curl -b /tmp/learning-hub-cookies.txt -c /tmp/learning-hub-cookies.txt \
-  -X POST http://localhost:3000/api/v1/auth/logout
-```
-
-Logout waits for session revocation before clearing the cookie. Further requests
-using that session return `401`, including repeated logout requests.
+Account mutations require the exact browser `Origin`. Sessions expire after two
+idle hours or 24 absolute hours. Only successful learner mutations and successful
+private GETs marked with `X-Learning-Hub-Activity: 1` reset the idle timer.
+`/me` and public requests never reset it.
 
 ### Saved materials
 
@@ -408,59 +312,20 @@ With PostgreSQL running, migrations applied, and a populated catalog, run:
 npm run test:api
 ```
 
-This starts the API and runs the Postman collection. The runner creates two
-temporary learners, one administrator, and their sessions, selects two active
-catalog materials and bookmarks them for the path owner, and removes the
-accounts, sessions, bookmarks, and their paths when the
-run finishes, including when assertions fail. Email delivery is not required. Use a local or
-dedicated test database.
-
-If the API is already running, use `npm run newman:run`. To run individual folders:
-
-```bash
-npm run newman:run -- --folder "Personal Learning Paths"
-
-# Administrator access and role changes
-npm run newman:run -- --folder "Admin User Management"
-```
-
-The personal-path folder covers all five routes, authentication, owner isolation,
-input validation, persisted updates, item ordering, empty paths, and deletion.
-The admin folder checks both admin routes, rejects learner and maintainer access,
-and verifies promotions and demotions using existing sessions. Final-admin and
-concurrent-demotion protection are covered by unit tests.
-GitHub Actions applies migrations after restoring the catalog snapshot and runs
-the same collection with temporary sessions.
-
-To run that folder directly in Postman, use two fresh learner accounts with valid
-sessions and set `baseURL`, `personalPathCookieName` (`session` locally),
-`personalPathOwnerToken`, `personalPathOtherToken`, `personalPathOtherId`,
-`personalMaterialA`, and `personalMaterialB`. Set `personalMissingPathId` to an
-unused UUID and `personalMissingMaterialId` to a nonexistent material ID. Bookmark
-both `personalMaterialA` and `personalMaterialB` using the path owner's session
-before running the personal-path folder. Run the
-entire folder in order; it captures the created path IDs automatically and
-deletes those paths at the end. Cookie-jar handling is disabled for these requests
-so each case uses only its explicit session header.
-The admin folder additionally needs `personalPathOwnerId` and `adminUserToken`
-for a third account with an administrator session. It changes the test learner's
-role and restores it to `LEARNER` at the end.
+This runs the anonymous folders in the Postman collection without seeding
+accounts. If the Gateway is already running, use `npm run newman:run`. The
+collection's old private/admin folders are historical. Current account and
+two-user isolation checks are in the [pilot runbook](docs/operations/cilogon-pilot.md).
 
 ## Stop the local services
 
-Stop PostgreSQL while preserving its data, and stop Mailpit if you started it:
+Stop PostgreSQL while preserving its data:
 
 ```bash
 docker compose stop postgres
-docker stop learning-hub-mailpit
 ```
 
-Start it again later with:
-
-```bash
-docker compose start postgres
-docker start learning-hub-mailpit
-```
+Start it again later with `docker compose start postgres`.
 
 ## Development workflow
 

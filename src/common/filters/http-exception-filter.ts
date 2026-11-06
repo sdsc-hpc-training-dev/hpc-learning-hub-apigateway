@@ -14,6 +14,9 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
+    const path = /^\/(?:api\/v1\/)?auth\/cilogon(?:\/|\?|$)/i.test(request.url)
+      ? request.url.split('?')[0]
+      : request.url;
 
     if (exception instanceof HttpException) {
       const status = exception.getStatus();
@@ -37,7 +40,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
         error: error,
         timestamp: new Date().toISOString(),
         message: message,
-        path: request.url,
+        path,
       });
     } else if (
       typeof exception === 'object' &&
@@ -49,7 +52,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
         error: 'Payload Too Large',
         timestamp: new Date().toISOString(),
         message: 'Request body is too large',
-        path: request.url,
+        path,
       });
     } else {
       response.status(500).json({
@@ -57,7 +60,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
         error: 'Internal Server Error',
         timestamp: new Date().toISOString(),
         message: 'Internal server error',
-        path: request.url,
+        path,
       });
     }
   }

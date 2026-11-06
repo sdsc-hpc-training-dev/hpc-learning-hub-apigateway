@@ -3,6 +3,7 @@
   "entry": [
     "src/main.ts",
     "src/database/data-source.ts",
+    "src/database/account-role.ts",
     "src/**/*.spec.ts",
     "test/**/*.ts"
   ],

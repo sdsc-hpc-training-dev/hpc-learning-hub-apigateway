@@ -3,3 +3,7 @@ export function privateFeaturesEnabled(
 ): boolean {
   return value?.trim().toLowerCase() === 'true';
 }
+
+export function accountsEnabled(value = process.env.ENABLE_ACCOUNTS): boolean {
+  return value === 'true';
+}

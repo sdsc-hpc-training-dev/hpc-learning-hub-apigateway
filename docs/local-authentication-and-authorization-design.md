@@ -1,5 +1,8 @@
 # Local Authentication and Authorization Design
 
+> Historical design. This password flow and its admin endpoints are not
+> mounted in the current Gateway. See the [CILogon pilot](operations/cilogon-pilot.md).
+
 The implemented V1 model uses local email/username and password authentication.
 It retains one local role per user and keeps public catalog access unauthenticated.
 
