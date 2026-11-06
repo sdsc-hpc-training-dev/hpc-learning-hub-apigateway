@@ -23,12 +23,15 @@ import {
   loginCookieName,
   protectAccountResponse,
   randomToken,
-  readSessionHash,
   readTokenCookie,
   tokenHash,
 } from './browser-policy';
 import { CilogonClientService } from './cilogon.service';
-import { type PilotRequest, PilotSessionGuard } from './pilot-session.guard';
+import {
+  type PilotRequest,
+  PilotSessionGuard,
+  SessionMode,
+} from './pilot-session.guard';
 
 class RequestBudget {
   private remaining = 0;
@@ -79,7 +82,8 @@ export class AccountsController {
       const state = randomToken();
       const nonce = randomToken();
       const pkceVerifier = randomToken();
-      const browserBinding = randomToken();
+      const browserBinding =
+        readTokenCookie(request, loginCookieName()) ?? randomToken();
       const url = await this.cilogon.buildLoginUrl({
         state,
         nonce,
@@ -92,7 +96,8 @@ export class AccountsController {
       );
       response.cookie(loginCookieName(), browserBinding, {
         ...sessionCookieClearOptions(),
-        maxAge: 600_000,
+        // Keep cancellation possible until any session minted by this attempt expires.
+        maxAge: 25 * 60 * 60 * 1000,
       });
       response.redirect(303, url.href);
     } catch {
@@ -108,11 +113,7 @@ export class AccountsController {
     protectAccountResponse(response);
     if (request.method !== 'GET') throw new NotFoundException();
     try {
-      const callback = this.browser.callbackUrl();
-      const queryIndex = request.originalUrl.indexOf('?');
-      if (queryIndex < 0 || request.originalUrl.length > 4096)
-        throw new UnauthorizedException();
-      callback.search = request.originalUrl.slice(queryIndex);
+      const callback = this.callbackUrl(request.originalUrl);
       const states = callback.searchParams.getAll('state');
       const state = states[0];
       const browserBinding = readTokenCookie(request, loginCookieName());
@@ -123,12 +124,13 @@ export class AccountsController {
         response.redirect(303, '/account?status=unavailable');
         return;
       }
+      const stateHash = tokenHash(state);
+      const browserBindingHash = tokenHash(browserBinding);
       const attempt = await this.accounts.consumeAttempt(
-        tokenHash(state),
-        tokenHash(browserBinding),
+        stateHash,
+        browserBindingHash,
       );
       if (!attempt) throw new UnauthorizedException();
-      response.clearCookie(loginCookieName(), sessionCookieClearOptions());
 
       const codes = callback.searchParams.getAll('code');
       if (
@@ -144,9 +146,12 @@ export class AccountsController {
       });
       const token = randomToken();
       const expiresAt = await this.accounts.establishSession(
+        stateHash,
+        browserBindingHash,
         identity,
         tokenHash(token),
       );
+      if (!expiresAt) throw new UnauthorizedException();
       response.cookie(
         sessionCookieName(),
         token,
@@ -160,22 +165,39 @@ export class AccountsController {
     }
   }
 
+  private callbackUrl(originalUrl: string): URL {
+    const callback = this.browser.callbackUrl();
+    const queryIndex = originalUrl.indexOf('?');
+    if (queryIndex < 0 || originalUrl.length > 4096)
+      throw new UnauthorizedException();
+    callback.search = originalUrl.slice(queryIndex);
+    return callback;
+  }
+
   @Post('auth/logout')
+  @UseGuards(PilotSessionGuard)
+  @SessionMode('logout')
   @HttpCode(204)
   async logout(
-    @Req() request: Request,
+    @Req() request: PilotRequest,
     @Res({ passthrough: true }) response: Response,
   ): Promise<void> {
-    protectAccountResponse(response);
-    this.browser.assertMutationOrigin(request);
-    const hash = readSessionHash(request);
-    if (hash) await this.accounts.revokeSession(hash);
-    response.clearCookie(sessionCookieName(), sessionCookieClearOptions());
+    const binding = readTokenCookie(request, loginCookieName());
+    await this.accounts.cancelBrowserLogin(
+      request.pilotSession?.browserBindingHash,
+      binding ? tokenHash(binding) : null,
+    );
+    if (request.pilotSession) {
+      response.clearCookie(sessionCookieName(), sessionCookieClearOptions());
+    }
   }
 
   @Get('me')
   @UseGuards(PilotSessionGuard)
-  me(@Req() request: PilotRequest): UserResponseDto {
+  @SessionMode('passive')
+  me(
+    @Req() request: PilotRequest,
+  ): UserResponseDto & { sessionContext: string } {
     return request.pilotSession!.user;
   }
 }

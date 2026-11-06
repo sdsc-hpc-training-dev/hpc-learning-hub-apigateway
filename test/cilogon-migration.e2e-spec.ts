@@ -26,6 +26,36 @@ const baselineMigrations = [
   AddEventDestinations1791532800000,
   CreateSiteFeedback1791561600000,
 ];
+const columnLeak = `
+  CREATE FUNCTION public.pilot_test_column_leak() RETURNS event_trigger
+  LANGUAGE plpgsql AS $$
+  BEGIN
+    IF EXISTS (SELECT FROM pg_event_trigger_ddl_commands()
+               WHERE object_identity = 'public.auth_identities') THEN
+      GRANT SELECT (subject) ON public.auth_identities TO PUBLIC;
+    END IF;
+  END $$;
+  CREATE EVENT TRIGGER pilot_test_column_leak ON ddl_command_end
+    WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION public.pilot_test_column_leak();
+`;
+
+async function rejectMigration(
+  baseline: DataSource,
+  setup: string,
+  message: string,
+): Promise<void> {
+  const runner = baseline.createQueryRunner();
+  await runner.startTransaction();
+  try {
+    await runner.query(setup);
+    await expect(new CilogonPilot1793952000000().up(runner)).rejects.toThrow(
+      message,
+    );
+  } finally {
+    await runner.rollbackTransaction();
+    await runner.release();
+  }
+}
 
 run('release migration on the baseline schema', () => {
   const baseline = new DataSource({
@@ -38,8 +68,7 @@ run('release migration on the baseline schema', () => {
   });
 
   beforeAll(async () => {
-    if (!connection.port)
-      throw new Error('Use the disposable migration fixture');
+    if (!connection.port) throw new Error('Use the local migration fixture');
     await baseline.initialize();
     await baseline.runMigrations();
     await baseline.query(`
@@ -66,18 +95,22 @@ run('release migration on the baseline schema', () => {
     "INSERT INTO public.migrations (timestamp, name) VALUES (1791955721334, 'CILogonUpdate1791955721334')",
     'CREATE TABLE public.auth_identities (sentinel integer)',
   ])('refuses unexpected prior CILogon markers', async (statement) => {
-    const runner = baseline.createQueryRunner();
-    await runner.startTransaction();
-    try {
-      await runner.query(statement);
-      await expect(new CilogonPilot1793952000000().up(runner)).rejects.toThrow(
-        'Unexpected pre-pilot schema',
-      );
-    } finally {
-      await runner.rollbackTransaction();
-      await runner.release();
-    }
+    await rejectMigration(baseline, statement, 'Unexpected pre-pilot schema');
   });
+
+  it.each([
+    'ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO cilogon_pilot_operator',
+    columnLeak,
+  ])(
+    'rejects a third-party table or column ACL at migration time',
+    async (leak) => {
+      await rejectMigration(baseline, leak, 'owner-only table and column ACLs');
+      const rows: unknown = await baseline.query(
+        "SELECT to_regclass('public.auth_identities') AS table_name",
+      );
+      expect(rows).toEqual([{ table_name: null }]);
+    },
+  );
 
   it('retains legacy rows and records the exact replacement ledger entry', async () => {
     await release.initialize();
@@ -85,7 +118,7 @@ run('release migration on the baseline schema', () => {
       { name: 'CilogonPilot1793952000000', timestamp: 1793952000000 },
     ]);
     const rows: unknown = await release.query(`
-      SELECT u.email, u.password_hash, u.role, s.idle_expires_at, c.code_hash, p.title
+      SELECT u.email, u.password_hash, u.role, s.idle_expires_at, s.browser_binding_hash, c.code_hash, p.title
       FROM public.users u
         JOIN public.auth_sessions s ON s.user_id = u.id
         JOIN public.auth_challenges c ON c.user_id = u.id
@@ -98,6 +131,7 @@ run('release migration on the baseline schema', () => {
         password_hash: 'legacy-hash',
         role: 'MAINTAINER',
         idle_expires_at: null,
+        browser_binding_hash: null,
         code_hash: 'legacy-challenge',
         title: 'Legacy Path',
       },

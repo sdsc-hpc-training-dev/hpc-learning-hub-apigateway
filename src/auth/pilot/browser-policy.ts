@@ -1,9 +1,19 @@
 import { ForbiddenException, Injectable, OnModuleInit } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { sessionCookieName } from '../session-cookie';
 
 const callbackPath = '/api/v1/auth/cilogon/callback';
+const accountPrefix =
+  /^\/api\/v1\/(?:me(?:\/|$)|auth\/(?:cilogon|logout)(?:\/|$))/i;
+const learnerPaths = ['/api/v1/me/bookmarks', '/api/v1/me/learning-paths'];
+const exactAccountPaths = new Set([
+  '/api/v1/me',
+  '/api/v1/auth/cilogon/login',
+  callbackPath,
+  '/api/v1/auth/logout',
+  ...learnerPaths,
+]);
 const opaqueToken = /^[A-Za-z0-9_-]{43}$/;
 export const loginCookieName = () =>
   process.env.NODE_ENV === 'production' ? '__Host-oidc-login' : 'oidc-login';
@@ -52,6 +62,31 @@ export class BrowserPolicy implements OnModuleInit {
 export function protectAccountResponse(response: Response): void {
   response.set('Cache-Control', 'private, no-store');
   response.set('Referrer-Policy', 'no-referrer');
+}
+
+export function enforceAccountPaths(
+  request: Request,
+  response: Response,
+  next: NextFunction,
+): void {
+  const path = request.path;
+  if (accountPrefix.test(path)) {
+    protectAccountResponse(response);
+    if (
+      !exactAccountPaths.has(path) &&
+      !learnerPaths.some((base) => isLearnerItemPath(path, base))
+    ) {
+      response.sendStatus(404);
+      return;
+    }
+  }
+  next();
+}
+
+function isLearnerItemPath(path: string, base: string): boolean {
+  if (!path.startsWith(base + '/')) return false;
+  const item = path.slice(base.length + 1);
+  return item.length > 0 && !item.includes('/');
 }
 
 export function randomToken(): string {

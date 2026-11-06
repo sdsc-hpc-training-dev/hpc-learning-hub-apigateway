@@ -13,7 +13,10 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { AccountsRepository } from '../src/auth/pilot/accounts.repository';
-import { tokenHash } from '../src/auth/pilot/browser-policy';
+import {
+  enforceAccountPaths,
+  tokenHash,
+} from '../src/auth/pilot/browser-policy';
 import {
   cilogonIssuer,
   CilogonClientService,
@@ -26,6 +29,8 @@ const origin = 'https://learning-hub.example.test';
 const prefix = '/api/v1';
 const callback = `${prefix}/auth/cilogon/callback`;
 const activity = 'X-Learning-Hub-Activity';
+const contextHeader = 'X-Learning-Hub-Session';
+const mismatchHeader = 'X-Learning-Hub-Session-Mismatch';
 const fixture = randomUUID();
 const identity = `pilot-test-${fixture}`;
 
@@ -37,10 +42,26 @@ function cookie(response: request.Response, name: string): string {
   return value!.split(';')[0]!;
 }
 
+function latch() {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { wait, release };
+}
+
 run('CILogon pilot with the restricted database login', () => {
   let app: INestApplication<App>;
   let owner: InstanceType<typeof Client>;
   let runtime: InstanceType<typeof Client>;
+  let pauseExchange:
+    | {
+        code: string;
+        reached: ReturnType<typeof latch>;
+        resume: ReturnType<typeof latch>;
+      }
+    | undefined;
+  const contexts = new Map<string, string>();
   const api = () => request(app.getHttpServer());
 
   beforeAll(async () => {
@@ -96,7 +117,7 @@ run('CILogon pilot with the restricted database login', () => {
             throw new Error('internal test provider detail');
           if (!code) throw new UnauthorizedException();
           const sub = `${identity}/${code}`;
-          return requireUcsdIdentity(
+          const verified = requireUcsdIdentity(
             { iss: cilogonIssuer, sub },
             {
               sub,
@@ -107,10 +128,16 @@ run('CILogon pilot with the restricted database login', () => {
                   : 'staff@ucsd.edu;member@ucsd.edu',
             },
           );
+          if (pauseExchange?.code === code) {
+            pauseExchange.reached.release();
+            return pauseExchange.resume.wait.then(() => verified);
+          }
+          return verified;
         },
       })
       .compile();
     app = module.createNestApplication({ logger: false });
+    app.use(enforceAccountPaths);
     app.setGlobalPrefix('api/v1');
     app.useGlobalPipes(
       new ValidationPipe({
@@ -129,9 +156,10 @@ run('CILogon pilot with the restricted database login', () => {
     await runtime?.end();
   });
 
-  async function start(code: string) {
+  async function start(code: string, binding = '') {
     const response = await api()
       .get(`${prefix}/auth/cilogon/login`)
+      .set('Cookie', binding)
       .set('Sec-Fetch-Site', 'same-origin')
       .expect('Cache-Control', 'private, no-store')
       .expect(303);
@@ -143,25 +171,40 @@ run('CILogon pilot with the restricted database login', () => {
   }
 
   async function signIn(code: string) {
-    const { binding, url } = await start(code);
+    return finish(await start(code));
+  }
+
+  async function finish({ binding, url }: Awaited<ReturnType<typeof start>>) {
     const response = await api()
       .get(url)
       .set('Cookie', binding)
       .expect('Referrer-Policy', 'no-referrer')
       .expect('Location', '/my-learning')
       .expect(303);
-    return cookie(response, '__Host-session');
+    const sessionCookie = cookie(response, '__Host-session');
+    const me = await api()
+      .get(`${prefix}/me`)
+      .set('Cookie', sessionCookie)
+      .expect(200);
+    contexts.set(
+      sessionCookie,
+      (me.body as { sessionContext: string }).sessionContext,
+    );
+    return sessionCookie;
   }
 
   async function session(sessionCookie: string) {
     const result = (await owner.query(
       `
-      SELECT last_seen_at, idle_expires_at, expires_at, revoked_at FROM public.auth_sessions
+      SELECT id, browser_binding_hash, last_seen_at, idle_expires_at, expires_at, revoked_at
+      FROM public.auth_sessions
       WHERE token_hash = $1
     `,
       [tokenHash(sessionCookie.split('=')[1]!)],
     )) as {
       rows: {
+        id: string;
+        browser_binding_hash: string;
         last_seen_at: Date;
         idle_expires_at: Date;
         expires_at: Date;
@@ -187,6 +230,217 @@ run('CILogon pilot with the restricted database login', () => {
     await api().get(`${prefix}/aida`).expect(404);
   });
 
+  it('rejects path aliases before login, callback, learner, and logout handlers', async () => {
+    for (const path of [
+      `${prefix}/auth/CILogon/login`,
+      `${prefix}/auth/cilogon/login/`,
+    ]) {
+      const alias = await api()
+        .get(path)
+        .expect(404)
+        .expect('Cache-Control', 'private, no-store');
+      expect(alias.headers['set-cookie']).toBeUndefined();
+    }
+    const attempt = await start('exact-route');
+    for (const path of [
+      attempt.url.replace('/callback?', '/Callback?'),
+      attempt.url.replace('/callback?', '/callback/?'),
+    ]) {
+      const alias = await api()
+        .get(path)
+        .set('Cookie', attempt.binding)
+        .expect(404);
+      expect(alias.headers['set-cookie']).toBeUndefined();
+    }
+    const signedIn = await finish(attempt);
+    const before = await session(signedIn);
+    for (const path of [
+      `${prefix}/Me/bookmarks`,
+      `${prefix}/me/bookmarks/`,
+      `${prefix}/me/Learning-Paths`,
+      `${prefix}/me/learning-paths/${fixture}/`,
+    ]) {
+      await api()
+        .get(path)
+        .set('Cookie', signedIn)
+        .set(contextHeader, contexts.get(signedIn)!)
+        .set(activity, '1')
+        .expect(404)
+        .expect('Cache-Control', 'private, no-store');
+    }
+    for (const path of [`${prefix}/auth/Logout`, `${prefix}/auth/logout/`]) {
+      const alias = await api()
+        .post(path)
+        .set('Cookie', signedIn)
+        .set('Origin', origin)
+        .set(contextHeader, contexts.get(signedIn)!)
+        .expect(404);
+      expect(alias.headers['set-cookie']).toBeUndefined();
+    }
+    expect(await session(signedIn)).toEqual(before);
+  });
+
+  it('rejects stale or absent context without reading, writing, touching, clearing, or cancelling', async () => {
+    const browser = await start('stale-context');
+    const stale = await finish(browser);
+    const live = await finish(await start('current-context', browser.binding));
+    const pending = await start('still-pending', browser.binding);
+    expect(pending.binding).toBe(browser.binding);
+    const before = await session(live);
+    const oldContext = contexts.get(stale)!;
+    const me = await api()
+      .get(`${prefix}/me`)
+      .set('Cookie', live)
+      .set(contextHeader, oldContext)
+      .expect(200);
+    const current = (me.body as { sessionContext: string }).sessionContext;
+    expect(current).toBe(before.id);
+    expect(before.browser_binding_hash).toBe(
+      tokenHash(browser.binding.split('=')[1]!),
+    );
+    expect(current).not.toBe(oldContext);
+    await api()
+      .get(`${prefix}/me/bookmarks`)
+      .set('Cookie', live)
+      .set(activity, '1')
+      .expect('Cache-Control', 'private, no-store')
+      .expect(mismatchHeader, '1')
+      .expect(409);
+    await api()
+      .get(`${prefix}/me/learning-paths`)
+      .set('Cookie', live)
+      .set(contextHeader, oldContext)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(mismatchHeader, '1')
+      .expect(409);
+    await api()
+      .post(`${prefix}/me/bookmarks`)
+      .set('Cookie', live)
+      .set('Origin', origin)
+      .set(contextHeader, oldContext)
+      .send({ materialId: fixture })
+      .expect(mismatchHeader, '1')
+      .expect(409);
+    await api()
+      .get(`${prefix}/me/bookmarks`)
+      .set('Cookie', live)
+      .set(contextHeader, current)
+      .expect(200, []);
+    for (const context of ['', oldContext]) {
+      const logout = await api()
+        .post(`${prefix}/auth/logout`)
+        .set('Cookie', `${live}; ${browser.binding}`)
+        .set('Origin', origin)
+        .set(contextHeader, context)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(mismatchHeader, '1')
+        .expect(409);
+      expect(logout.headers['set-cookie']).toBeUndefined();
+    }
+    expect(await session(live)).toEqual(before);
+    await finish(pending);
+  });
+
+  it('logout cancels consumed and pending attempts during a paused provider exchange, including replay', async () => {
+    const browser = await start('before-cancellation');
+    const signedIn = await finish(browser);
+    const pending = await start('pending-cancellation', browser.binding);
+    const racing = await start('paused-exchange', browser.binding);
+    const reached = latch();
+    const resume = latch();
+    pauseExchange = { code: 'paused-exchange', reached, resume };
+    const response = api()
+      .get(racing.url)
+      .set('Cookie', racing.binding)
+      .then((result) => result);
+    try {
+      await Promise.race([
+        reached.wait,
+        response.then(() => {
+          throw new Error('Exchange did not pause');
+        }),
+      ]);
+      const replay = await api()
+        .get(racing.url)
+        .set('Cookie', racing.binding)
+        .expect('Location', '/account?status=denied')
+        .expect(303);
+      expect(replay.headers['set-cookie']).toBeUndefined();
+      await api()
+        .post(`${prefix}/auth/logout`)
+        .set('Origin', origin)
+        .set('Cookie', `${signedIn}; ${racing.binding}`)
+        .set(contextHeader, contexts.get(signedIn)!)
+        .expect(204);
+    } finally {
+      resume.release();
+      pauseExchange = undefined;
+    }
+    const denied = await response;
+    expect(denied.get('Location')).toBe('/account?status=denied');
+    expect(denied.headers['set-cookie']).toBeUndefined();
+    for (const attempt of [pending, racing]) {
+      await api()
+        .get(attempt.url)
+        .set('Cookie', attempt.binding)
+        .expect('Location', '/account?status=denied')
+        .expect(303);
+    }
+    await api().get(`${prefix}/me`).set('Cookie', signedIn).expect(401);
+    const created = (await owner.query(
+      'SELECT user_id FROM public.auth_identities WHERE subject = $1',
+      [`${identity}/paused-exchange`],
+    )) as { rows: unknown[] };
+    expect(created.rows).toEqual([]);
+  });
+
+  it('logout without a session cookie revokes a finalized callback whose response has not arrived', async () => {
+    const racing = await start('pause-after-commit');
+    const repository = app.get(AccountsRepository);
+    const finalize = repository.establishSession.bind(repository);
+    const reached = latch();
+    const resume = latch();
+    const spy = jest
+      .spyOn(repository, 'establishSession')
+      .mockImplementationOnce(async (...args) => {
+        const result = await finalize(...args);
+        reached.release();
+        await resume.wait;
+        return result;
+      });
+    const response = api()
+      .get(racing.url)
+      .set('Cookie', racing.binding)
+      .then((result) => result);
+    try {
+      await Promise.race([
+        reached.wait,
+        response.then(() => {
+          throw new Error('Finalization did not pause');
+        }),
+      ]);
+      const logout = await api()
+        .post(`${prefix}/auth/logout`)
+        .set('Cookie', racing.binding)
+        .set('Origin', origin)
+        .expect(204);
+      expect(logout.headers['set-cookie']).toBeUndefined();
+    } finally {
+      resume.release();
+      spy.mockRestore();
+    }
+    const delayed = await response;
+    expect(delayed.get('Location')).toBe('/my-learning');
+    const revoked = cookie(delayed, '__Host-session');
+    expect((await session(revoked)).revoked_at).not.toBeNull();
+    await api().get(`${prefix}/me`).set('Cookie', revoked).expect(401);
+    await api()
+      .get(racing.url)
+      .set('Cookie', racing.binding)
+      .expect('Location', '/account?status=denied')
+      .expect(303);
+  });
+
   it('binds state to the initiating browser and denies replay, ineligible identity, and outages safely', async () => {
     await api().head(`${prefix}/auth/cilogon/login`).expect(404);
     const attempt = await start('alum');
@@ -200,9 +454,7 @@ run('CILogon pilot with the restricted database login', () => {
       .expect('Location', '/account?status=denied')
       .expect(303);
     expect(denied.text).not.toContain('alum');
-    expect(denied.headers['set-cookie']).not.toContainEqual(
-      expect.stringContaining('__Host-session='),
-    );
+    expect(denied.headers['set-cookie']).toBeUndefined();
     const replay = await api()
       .get(attempt.url)
       .set('Cookie', attempt.binding)
@@ -215,8 +467,8 @@ run('CILogon pilot with the restricted database login', () => {
       .expect('Location', '/account?status=unavailable')
       .expect(303);
     const accounts = (await owner.query(
-      'SELECT user_id FROM public.auth_identities WHERE subject LIKE $1',
-      [`${identity}/%`],
+      'SELECT user_id FROM public.auth_identities WHERE subject = ANY($1::text[])',
+      [[`${identity}/alum`, `${identity}/outage`]],
     )) as { rows: unknown[] };
     expect(accounts.rows).toHaveLength(0);
   });
@@ -242,8 +494,16 @@ run('CILogon pilot with the restricted database login', () => {
   it('isolates two learners and touches only successful activity on private learner routes', async () => {
     const a = await signIn('alice');
     const b = await signIn('bob');
-    const me = await api().get(`${prefix}/me`).set('Cookie', a).expect(200);
-    const account = me.body as { id: string; username: string };
+    const me = await api()
+      .get(`${prefix}/me`)
+      .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
+      .expect(200);
+    const account = me.body as {
+      id: string;
+      username: string;
+      sessionContext: string;
+    };
     expect(typeof account.id).toBe('string');
     expect(typeof account.username).toBe('string');
     expect(account).toEqual({
@@ -251,6 +511,7 @@ run('CILogon pilot with the restricted database login', () => {
       username: account.username,
       email: null,
       role: 'LEARNER',
+      sessionContext: contexts.get(a),
     });
     const first = await session(a);
     expect(first.expires_at.getTime() - first.last_seen_at.getTime()).toBe(
@@ -262,23 +523,31 @@ run('CILogon pilot with the restricted database login', () => {
     await api()
       .get(`${prefix}/me`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set(activity, '1')
       .expect(200);
     await api()
       .get(`${prefix}/health`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set(activity, '1')
       .expect(200);
-    await api().get(`${prefix}/me/bookmarks`).set('Cookie', a).expect(200, []);
+    await api()
+      .get(`${prefix}/me/bookmarks`)
+      .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
+      .expect(200, []);
     await api()
       .post(`${prefix}/me/bookmarks`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set('Origin', 'https://other.example.test')
       .send({ materialId: fixture })
       .expect(403);
     await api()
       .post(`${prefix}/me/bookmarks`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
       .send({ materialId: fixture, userId: fixture })
       .expect(400);
@@ -286,6 +555,7 @@ run('CILogon pilot with the restricted database login', () => {
     await api()
       .get(`${prefix}/me/bookmarks`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set(activity, '1')
       .expect(200, []);
     const foreground = await session(a);
@@ -296,25 +566,38 @@ run('CILogon pilot with the restricted database login', () => {
     await api()
       .post(`${prefix}/me/bookmarks`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
       .send({ materialId: fixture })
       .expect(201);
     expect((await session(a)).last_seen_at.getTime()).toBeGreaterThan(
       foreground.last_seen_at.getTime(),
     );
+    const duplicate = await api()
+      .post(`${prefix}/me/bookmarks`)
+      .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
+      .set('Origin', origin)
+      .send({ materialId: fixture })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(409);
+    expect(duplicate.get(mismatchHeader)).toBeUndefined();
     await api()
       .get(`${prefix}/me/bookmarks`)
       .set('Cookie', b)
+      .set(contextHeader, contexts.get(b)!)
       .set(activity, '1')
       .expect(200, []);
     await api()
       .delete(`${prefix}/me/bookmarks/${fixture}`)
       .set('Cookie', b)
+      .set(contextHeader, contexts.get(b)!)
       .set('Origin', origin)
       .expect(204);
     const bookmarks = await api()
       .get(`${prefix}/me/bookmarks`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .expect(200);
     expect(bookmarks.body).toEqual([
       expect.objectContaining({ materialId: fixture }),
@@ -322,40 +605,72 @@ run('CILogon pilot with the restricted database login', () => {
     const created = await api()
       .post(`${prefix}/me/learning-paths`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
       .send({ title: 'Pilot', items: [{ materialId: fixture, position: 0 }] })
       .expect(201);
     const path = `${prefix}/me/learning-paths/${(created.body as { id: string }).id}`;
     const before = await session(b);
-    await api().get(path).set('Cookie', b).set(activity, '1').expect(404);
+    await api()
+      .get(path)
+      .set('Cookie', b)
+      .set(contextHeader, contexts.get(b)!)
+      .set(activity, '1')
+      .expect(404);
     await api()
       .patch(path)
       .set('Cookie', b)
+      .set(contextHeader, contexts.get(b)!)
       .set('Origin', origin)
       .send({ title: 'Hijack' })
       .expect(404);
-    await api().delete(path).set('Cookie', b).set('Origin', origin).expect(404);
+    await api()
+      .delete(path)
+      .set('Cookie', b)
+      .set(contextHeader, contexts.get(b)!)
+      .set('Origin', origin)
+      .expect(404);
     expect(await session(b)).toEqual(before);
     await api()
       .patch(path)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
       .send({ title: 'Updated' })
       .expect(200);
-    await api().get(path).set('Cookie', a).set(activity, '1').expect(200);
-    await api().post(`${prefix}/auth/logout`).set('Cookie', a).expect(403);
+    await api()
+      .get(path)
+      .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
+      .set(activity, '1')
+      .expect(200);
     await api()
       .post(`${prefix}/auth/logout`)
       .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
+      .expect(403);
+    await api()
+      .post(`${prefix}/auth/logout`)
+      .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
       .expect(204);
-    await api().get(`${prefix}/me`).set('Cookie', a).expect(401);
-    await api().get(`${prefix}/me`).set('Cookie', b).expect(200);
+    await api()
+      .get(`${prefix}/me`)
+      .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
+      .expect(401);
+    await api()
+      .get(`${prefix}/me`)
+      .set('Cookie', b)
+      .set(contextHeader, contexts.get(b)!)
+      .expect(200);
     const repeat = await signIn('alice');
     await api()
       .get(`${prefix}/me`)
       .set('Cookie', repeat)
-      .expect(200, me.body as object);
+      .expect(200, { ...account, sessionContext: contexts.get(repeat) });
+    expect(contexts.get(repeat)).not.toBe(contexts.get(a));
   });
 
   it.each(['idle_expires_at', 'expires_at'] as const)(
@@ -411,10 +726,12 @@ run('CILogon pilot with the restricted database login', () => {
       signIn('concurrent'),
     ]);
     const a = await api().get(`${prefix}/me`).set('Cookie', first).expect(200);
+    const account = a.body as { id: string };
     await api()
       .get(`${prefix}/me`)
       .set('Cookie', second)
-      .expect(200, a.body as object);
+      .expect(200, { ...account, sessionContext: contexts.get(second) });
+    expect(contexts.get(second)).not.toBe(contexts.get(first));
   });
 
   it('denies runtime role writes and audits operator changes with session revocation', async () => {
@@ -475,4 +792,45 @@ run('CILogon pilot with the restricted database login', () => {
       },
     ]);
   });
+
+  it.each([
+    [
+      'GRANT TEMPORARY ON DATABASE cilogon_pilot_test TO PUBLIC',
+      'REVOKE TEMPORARY ON DATABASE cilogon_pilot_test FROM PUBLIC',
+    ],
+    [
+      'GRANT CREATE ON DATABASE cilogon_pilot_test TO cilogon_pilot_runtime',
+      'REVOKE CREATE ON DATABASE cilogon_pilot_test FROM cilogon_pilot_runtime',
+    ],
+    [
+      'GRANT UPDATE (nonce) ON public.oidc_login_transactions TO PUBLIC',
+      'REVOKE UPDATE (nonce) ON public.oidc_login_transactions FROM PUBLIC',
+    ],
+    [
+      'GRANT SELECT ON public.account_role_audit TO cilogon_pilot_runtime',
+      'REVOKE SELECT ON public.account_role_audit FROM cilogon_pilot_runtime',
+    ],
+    [
+      'GRANT SELECT (role) ON public.users TO cilogon_pilot_runtime WITH GRANT OPTION',
+      'REVOKE GRANT OPTION FOR SELECT (role) ON public.users FROM cilogon_pilot_runtime',
+    ],
+    [
+      "ALTER TABLE public.users ALTER COLUMN role SET DEFAULT 'ADMIN'",
+      "ALTER TABLE public.users ALTER COLUMN role SET DEFAULT 'LEARNER'",
+    ],
+  ])(
+    'rejects unauthorized database settings at startup: %s',
+    async (setup, restore) => {
+      const repository = app.get(AccountsRepository);
+      await owner.query(setup);
+      try {
+        await expect(repository.onModuleInit()).rejects.toThrow(
+          'restricted runtime grants',
+        );
+      } finally {
+        await owner.query(restore);
+      }
+      await expect(repository.onModuleInit()).resolves.toBeUndefined();
+    },
+  );
 });

@@ -1,14 +1,23 @@
 /* eslint-disable max-lines-per-function -- Keep each route's security cases together. */
 import { type ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import type { Response } from 'express';
 import { lastValueFrom, of, throwError } from 'rxjs';
 import { UserRole } from '../../database/entities/user.entity';
 import { AccountsController } from './accounts.controller';
 import type { AccountsRepository } from './accounts.repository';
-import { BrowserPolicy, tokenHash } from './browser-policy';
+import {
+  BrowserPolicy,
+  enforceAccountPaths,
+  tokenHash,
+} from './browser-policy';
 import type { CilogonClientService } from './cilogon.service';
 import { LearnerActivityInterceptor } from './learner-activity.interceptor';
-import { type PilotRequest, PilotSessionGuard } from './pilot-session.guard';
+import {
+  type PilotRequest,
+  PilotSessionGuard,
+  SessionMode,
+} from './pilot-session.guard';
 
 const origin = 'https://pilot.example.test';
 const path = '/api/v1/auth/cilogon/callback';
@@ -20,16 +29,24 @@ const user = {
   username: 'learner',
   email: null,
   role: UserRole.LEARNER,
+  sessionContext: 'a67fc9e9-4061-412c-8e8a-2255d2417303',
 };
 
 function fixture({
   method = 'GET',
   headers = {},
   url = `${path}?state=${state}&code=test`,
-}: { method?: string; headers?: Record<string, string>; url?: string } = {}) {
+  mode,
+}: {
+  method?: string;
+  headers?: Record<string, string>;
+  url?: string;
+  mode?: 'passive' | 'logout';
+} = {}) {
   const request = {
     method,
     originalUrl: url,
+    path: url.split('?')[0],
     headers,
     get: (header: string) => headers[header.toLowerCase()],
   } as unknown as PilotRequest;
@@ -38,8 +55,12 @@ function fixture({
     redirect: jest.fn(),
     cookie: jest.fn(),
     clearCookie: jest.fn(),
+    sendStatus: jest.fn(),
   };
+  const handler = () => undefined;
+  if (mode) Reflect.defineMetadata(SessionMode.KEY, mode, handler);
   const context = {
+    getHandler: () => handler,
     switchToHttp: () => ({
       getRequest: () => request,
       getResponse: () => response,
@@ -55,8 +76,10 @@ function setup() {
       .fn()
       .mockResolvedValue({ nonce: 'nonce', pkceVerifier: 'verifier' }),
     establishSession: jest.fn().mockResolvedValue(new Date()),
-    findSession: jest.fn().mockResolvedValue(user),
-    revokeSession: jest.fn(),
+    findSession: jest
+      .fn()
+      .mockResolvedValue({ ...user, browserBindingHash: tokenHash(binding) }),
+    cancelBrowserLogin: jest.fn(),
     touchSession: jest.fn(),
   };
   const oidc = {
@@ -79,7 +102,7 @@ function setup() {
       browser,
       oidc as unknown as CilogonClientService,
     ),
-    guard: new PilotSessionGuard(accounts, browser),
+    guard: new PilotSessionGuard(accounts, browser, new Reflector()),
     interceptor: new LearnerActivityInterceptor(accounts),
   };
 }
@@ -99,6 +122,22 @@ afterEach(() => {
 });
 
 describe('pilot browser policy', () => {
+  it.each([
+    ['/api/v1/auth/cilogon/Callback?code=private', false, true],
+    ['/API/v1/me', false, true],
+    ['/api/v1/me/bookmarks/', false, true],
+    ['/api/v1/me/bookmarks/CaseSensitiveMaterial', true, true],
+    ['/api/v1/auth/cilogon/callback?code=private', true, true],
+    ['/api/v1/materials/', true, false],
+  ])('only routes canonical account paths: %s', (url, allowed, accountPath) => {
+    const http = fixture({ url });
+    const next = jest.fn();
+    enforceAccountPaths(http.request, http.res, next);
+    expect(next).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(http.response.sendStatus).toHaveBeenCalledTimes(allowed ? 0 : 1);
+    expect(http.response.set).toHaveBeenCalledTimes(accountPath ? 2 : 0);
+  });
+
   it.each([
     undefined,
     '',
@@ -244,10 +283,7 @@ describe('pilot login and callback', () => {
       },
     );
     expect(http.response.redirect).toHaveBeenCalledWith(303, '/my-learning');
-    expect(http.response.clearCookie).toHaveBeenCalledWith(
-      '__Host-oidc-login',
-      expect.any(Object),
-    );
+    expect(http.response.clearCookie).not.toHaveBeenCalled();
   });
 });
 
@@ -269,9 +305,13 @@ describe('pilot sessions and activity', () => {
 
   it('returns only the guarded account and requires exact Origin for mutation and logout', async () => {
     const { controller, guard, store } = setup();
-    const head = fixture({ method: 'HEAD', headers: { cookie } });
+    const head = fixture({
+      method: 'HEAD',
+      headers: { cookie },
+      mode: 'passive',
+    });
     await expect(guard.canActivate(head.context)).resolves.toBe(true);
-    expect(controller.me(head.request)).toBe(user);
+    expect(controller.me(head.request)).toEqual(user);
     const cross = fixture({
       method: 'POST',
       headers: { cookie, origin: origin + ':443' },
@@ -279,21 +319,47 @@ describe('pilot sessions and activity', () => {
     await expect(guard.canActivate(cross.context)).rejects.toMatchObject({
       status: 403,
     });
-    await expect(
-      controller.logout(cross.request, cross.res),
-    ).rejects.toMatchObject({ status: 403 });
-    const same = fixture({ method: 'POST', headers: { cookie, origin } });
+    const same = fixture({
+      method: 'POST',
+      mode: 'logout',
+      headers: {
+        cookie,
+        origin,
+        'x-learning-hub-session': user.sessionContext,
+      },
+    });
     await expect(guard.canActivate(same.context)).resolves.toBe(true);
     await controller.logout(same.request, same.res);
-    expect(store.revokeSession).toHaveBeenCalledWith(tokenHash(token));
-    const noCookie = fixture({ method: 'POST', headers: { origin } });
+    expect(store.cancelBrowserLogin).toHaveBeenCalledWith(
+      tokenHash(binding),
+      null,
+    );
+    const noCookie = fixture({
+      method: 'POST',
+      headers: { origin },
+      mode: 'logout',
+    });
+    await expect(guard.canActivate(noCookie.context)).resolves.toBe(true);
     await controller.logout(noCookie.request, noCookie.res);
-    expect(store.revokeSession).toHaveBeenCalledTimes(1);
+    expect(store.cancelBrowserLogin).toHaveBeenLastCalledWith(undefined, null);
+    expect(noCookie.response.clearCookie).not.toHaveBeenCalled();
     store.findSession.mockResolvedValue(undefined);
     await expect(guard.canActivate(head.context)).rejects.toMatchObject({
       status: 401,
     });
   });
+
+  it.each([{}, { 'x-learning-hub-session': 'stale' }])(
+    'rejects a missing or mismatched context before authorizing: %p',
+    async (headers) => {
+      const { guard } = setup();
+      const http = fixture({ headers: { ...headers, cookie } });
+      await expect(guard.canActivate(http.context)).rejects.toMatchObject({
+        status: 409,
+      });
+      expect(http.request.currentUser).toBeUndefined();
+    },
+  );
 
   it.each([
     ['GET', '1', true, true],
@@ -310,7 +376,12 @@ describe('pilot sessions and activity', () => {
         method,
         headers: { 'x-learning-hub-activity': activity },
       });
-      if (session) http.request.pilotSession = { user, tokenHash: 'hash' };
+      if (session)
+        http.request.pilotSession = {
+          user,
+          tokenHash: 'hash',
+          browserBindingHash: 'binding-hash',
+        };
       await expect(
         lastValueFrom(
           interceptor.intercept(http.context, { handle: () => of('ok') }),

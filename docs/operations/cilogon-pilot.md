@@ -18,9 +18,18 @@
   callback sets an HttpOnly, SameSite=Lax session cookie and redirects to
   `/my-learning`; other outcomes go to `/account?status=denied` or
   `/account?status=unavailable`. There is no client-supplied return URL. Logout
-  is same-origin POST with the browser's Origin, revokes the server session,
-  and clears the cookie; repeated logout is safe.
-- `/me` is read-only for session purposes. Send `X-Learning-Hub-Activity: 1`
+  is same-origin POST with the browser's Origin. It revokes the matching
+  session and clears its cookie; with no active session it can still cancel
+  a login for the supplied browser-binding cookie without clearing a newer
+  session cookie. Use the exact route spelling, with no trailing slash.
+- Passive `GET /api/v1/me` is read-only for session purposes and returns a
+  nonsecret `sessionContext` UUID for the authenticated session (not a token).
+  All `/me/*` private calls and logout with a valid cookie must send that
+  exact value as `X-Learning-Hub-Session`. Missing or mismatched context returns
+  `409` with no-store and `X-Learning-Hub-Session-Mismatch: 1` before any learner
+  operation or logout side effect. Other conflicts never set that header.
+  Clear stale client state; never auto-retry a stale mutation under a new context.
+- Send `X-Learning-Hub-Activity: 1`
   only on foreground bookmark and personal-path GETs while using My Learning.
   Do not set it for polling, prefetch, probes, or ordinary catalog browsing.
   Successful learner writes count; invalid input and unauthorized responses do
@@ -41,6 +50,16 @@
   backstops, not a distributed or per-client limiter. Successful login starts
   clean at most 100 expired attempts; when there is no login traffic, the last
   expired attempts can remain until the next start or operator cleanup.
+- Callback claims an attempt once, exchanges at CILogon outside any database
+  transaction, then deletes the consumed attempt and mints the session in one
+  transaction. Logout cancels pending and consumed attempts and revokes
+  sessions for the supplied and authenticated browser bindings under the same
+  database locks. A delayed callback response may still set a cookie after
+  logout if finalize committed first, but that token has already been revoked.
+  The HttpOnly binding is reused across starts and retained across callbacks;
+  it does not authenticate requests. Cancellation is scoped to bindings
+  observable in the logout request, not a different browser or a concurrent
+  first login response that has not supplied its distinct binding yet.
 
 ## Database and operator procedure
 
@@ -55,8 +74,12 @@
    reconciled separately; do not drop or rename data to make the check pass.
    The replacement preserves users, password hashes, challenges, sessions,
    personal paths, bookmarks, and feedback. Legacy session rows remain but do
-   not authenticate in this pilot. Review migration locks and schedule a bounded
-   maintenance window.
+   not authenticate in this pilot. The same release migration adds
+   `auth_sessions.browser_binding_hash` (nullable for legacy rows), a binding
+   consistency constraint and index, and `oidc_login_transactions.consumed_at`
+   plus a binding index. It refuses any non-owner table or column ACL on the
+   three newly created auth tables before runtime/operator grants. Review
+   migration locks and schedule a bounded maintenance window.
 3. Create a fresh dedicated login with no memberships, ownership, elevated
    attributes, or prior ACLs; provision its password outside shell history.
    Run as the object owner:
@@ -66,9 +89,14 @@
    PUBLIC. Only `username` is insertable on `users`; no user column is
    updatable by runtime, and the password hash is not readable. Existing
    runtime roles, ingestion, and the database's PUBLIC/TEMP policy are not
-   modified. Review inherited TEMP separately before rollout. In the actual
-   running process, verify its database identity and repeat the negative
-   privilege probes as that login. Do not supply an owner credential to Gateway.
+   modified. The script and Gateway startup both reject effective database
+   TEMPORARY/CREATE (including via PUBLIC), schema CREATE, a users.role
+   default other than LEARNER, and deviations from the expected protected
+   table and column permissions. Coordinate
+   inherited TEMP mitigation and approved operator ACLs separately before
+   rollout. In the actual running process, verify its database identity
+   and repeat the negative privilege probes as that login. Do not supply an
+   owner credential to Gateway.
    A stolen runtime credential still has learner-data and session-write access;
    column grants prevent role assignment, not all forms of account impersonation.
 4. Confirm the ingestion worker accepts this exact ledger and preserves the
@@ -116,6 +144,8 @@ $env:DB_USERNAME='postgres'
 $env:DB_PASSWORD='local_pilot_owner'
 npm run migration:run
 docker exec cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v ON_ERROR_STOP=1 -c "CREATE ROLE cilogon_pilot_runtime LOGIN PASSWORD 'local_pilot_runtime'; CREATE ROLE cilogon_pilot_operator LOGIN PASSWORD 'local_pilot_operator';"
+# Disposable fixture only. Production PUBLIC/TEMP mitigation is coordinated separately.
+docker exec cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v ON_ERROR_STOP=1 -c "REVOKE TEMPORARY ON DATABASE cilogon_pilot_test FROM PUBLIC;"
 Get-Content -Raw docs/operations/cilogon-pilot-runtime-grants.sql | docker exec -i cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v runtime_role=cilogon_pilot_runtime -f -
 docker exec cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v ON_ERROR_STOP=1 -c "GRANT USAGE ON SCHEMA public TO cilogon_pilot_operator; GRANT SELECT (id, role), UPDATE (role, updated_at) ON public.users TO cilogon_pilot_operator; GRANT SELECT (user_id, revoked_at), UPDATE (revoked_at) ON public.auth_sessions TO cilogon_pilot_operator; GRANT INSERT (target_user_id, previous_role, new_role, ticket) ON public.account_role_audit TO cilogon_pilot_operator;"
 docker exec cilogon-pilot-local psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE cilogon_pilot_migration_test;"

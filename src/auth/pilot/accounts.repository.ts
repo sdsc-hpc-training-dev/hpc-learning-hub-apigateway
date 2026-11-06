@@ -1,5 +1,5 @@
 import { Injectable, type OnModuleInit } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, type EntityManager } from 'typeorm';
 import type { UserResponseDto } from '../../users/dto/user-response.dto';
 import type { PilotIdentity } from './cilogon.service';
 
@@ -8,23 +8,27 @@ interface LoginAttempt {
   pkceVerifier: string;
 }
 
+interface ActiveSession extends UserResponseDto {
+  sessionContext: string;
+  browserBindingHash: string;
+}
+
+function lockBrowser(
+  db: EntityManager,
+  browserBindingHash: string,
+): Promise<unknown> {
+  return db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 2))', [
+    browserBindingHash,
+  ]);
+}
+
 @Injectable()
 export class AccountsRepository implements OnModuleInit {
   constructor(private readonly database: DataSource) {}
 
   async onModuleInit(): Promise<void> {
     const rows: { ready: boolean }[] = await this.database.query(`
-      SELECT coalesce(
-        has_column_privilege('public.users', 'username', 'INSERT')
-        AND NOT has_column_privilege('public.users', 'role', 'INSERT, UPDATE')
-        AND NOT has_column_privilege('public.users', 'password_hash', 'SELECT')
-        AND NOT has_table_privilege('public.users', 'DELETE, TRUNCATE, TRIGGER')
-        AND has_column_privilege('public.auth_sessions', 'idle_expires_at', 'UPDATE')
-        AND has_table_privilege(to_regclass('public.oidc_login_transactions'), 'DELETE')
-        AND has_column_privilege(to_regclass('public.auth_identities'), 'subject', 'INSERT')
-        AND to_regclass('public.account_role_audit') IS NOT NULL,
-        false
-      ) AS ready
+      SELECT public.cilogon_pilot_runtime_ready(current_user) AS ready
     `);
     if (!rows[0]?.ready) {
       throw new Error(
@@ -38,8 +42,8 @@ export class AccountsRepository implements OnModuleInit {
     browserBindingHash: string,
     attempt: LoginAttempt,
   ): Promise<void> {
-    await this.database.transaction(async (db) => {
-      await db.query(`
+    // Cleanup releases row locks before the per-browser transaction starts.
+    await this.database.query(`
         WITH cleanup AS MATERIALIZED (
           SELECT pg_try_advisory_xact_lock(19642, 1) AS acquired
         )
@@ -48,7 +52,9 @@ export class AccountsRepository implements OnModuleInit {
           WHERE cleanup.acquired AND expires_at <= statement_timestamp()
           ORDER BY expires_at LIMIT 100
         )
-      `);
+    `);
+    await this.database.transaction('READ COMMITTED', async (db) => {
+      await lockBrowser(db, browserBindingHash);
       await db.query(
         `
         INSERT INTO public.oidc_login_transactions
@@ -67,9 +73,9 @@ export class AccountsRepository implements OnModuleInit {
     const rows: LoginAttempt[] = await this.database.query(
       `
       WITH consumed AS (
-        DELETE FROM public.oidc_login_transactions
+        UPDATE public.oidc_login_transactions SET consumed_at = clock_timestamp()
         WHERE state_hash = $1 AND browser_binding_hash = $2
-          AND expires_at > clock_timestamp()
+          AND consumed_at IS NULL AND expires_at > clock_timestamp()
         RETURNING nonce, pkce_verifier AS "pkceVerifier"
       ) SELECT * FROM consumed
     `,
@@ -78,12 +84,32 @@ export class AccountsRepository implements OnModuleInit {
     return rows[0];
   }
 
-  establishSession(identity: PilotIdentity, tokenHash: string): Promise<Date> {
+  establishSession(
+    stateHash: string,
+    browserBindingHash: string,
+    identity: PilotIdentity,
+    tokenHash: string,
+  ): Promise<Date | undefined> {
     return this.database.transaction('READ COMMITTED', async (db) => {
+      // Logout takes the same lock. If it wins, the consumed row is gone;
+      // if finalize wins, logout can see the committed, binding-linked session.
+      await lockBrowser(db, browserBindingHash);
       // Serialize first logins for an issuer/subject, not by email or affiliation.
       await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
         JSON.stringify([identity.issuer, identity.subject]),
       ]);
+      const finalized: { state_hash: string }[] = await db.query(
+        `
+        WITH finalized AS (
+          DELETE FROM public.oidc_login_transactions
+          WHERE state_hash = $1 AND browser_binding_hash = $2
+            AND consumed_at IS NOT NULL AND expires_at > clock_timestamp()
+          RETURNING state_hash
+        ) SELECT * FROM finalized
+        `,
+        [stateHash, browserBindingHash],
+      );
+      if (!finalized.length) return undefined;
       const linked: { user_id: string }[] = await db.query(
         `
         SELECT user_id FROM public.auth_identities WHERE issuer = $1 AND subject = $2
@@ -114,20 +140,22 @@ export class AccountsRepository implements OnModuleInit {
       const sessions: { expires_at: Date }[] = await db.query(
         `
         WITH timing AS (SELECT clock_timestamp() AS ts)
-        INSERT INTO public.auth_sessions (user_id, token_hash, expires_at, idle_expires_at, last_seen_at)
-        SELECT $1, $2, ts + interval '24 hours', ts + interval '2 hours', ts FROM timing
+        INSERT INTO public.auth_sessions
+          (user_id, token_hash, expires_at, idle_expires_at, last_seen_at, browser_binding_hash)
+        SELECT $1, $2, ts + interval '24 hours', ts + interval '2 hours', ts, $3 FROM timing
         RETURNING expires_at
       `,
-        [userId, tokenHash],
+        [userId, tokenHash, browserBindingHash],
       );
       return sessions[0]!.expires_at;
     });
   }
 
-  async findSession(tokenHash: string): Promise<UserResponseDto | undefined> {
-    const rows: UserResponseDto[] = await this.database.query(
+  async findSession(tokenHash: string): Promise<ActiveSession | undefined> {
+    const rows: ActiveSession[] = await this.database.query(
       `
-      SELECT u.id, u.username, u.email, u.role
+      SELECT u.id, u.username, u.email, u.role, s.id AS "sessionContext",
+        s.browser_binding_hash AS "browserBindingHash"
       FROM public.auth_sessions s JOIN public.users u ON u.id = s.user_id
       WHERE s.token_hash = $1 AND s.revoked_at IS NULL
         AND s.expires_at > statement_timestamp() AND s.idle_expires_at > statement_timestamp()
@@ -156,13 +184,33 @@ export class AccountsRepository implements OnModuleInit {
     );
   }
 
-  async revokeSession(tokenHash: string): Promise<void> {
-    await this.database.query(
-      `
-      UPDATE public.auth_sessions SET revoked_at = clock_timestamp()
-      WHERE token_hash = $1 AND idle_expires_at IS NOT NULL AND revoked_at IS NULL
-    `,
-      [tokenHash],
-    );
+  async cancelBrowserLogin(
+    sessionBinding: string | undefined,
+    cookieBinding: string | null,
+  ): Promise<void> {
+    const bindings = [
+      ...new Set(
+        [sessionBinding, cookieBinding].filter((binding): binding is string =>
+          Boolean(binding),
+        ),
+      ),
+    ].sort();
+    if (!bindings.length) return;
+    await this.database.transaction('READ COMMITTED', async (db) => {
+      for (const binding of bindings) await lockBrowser(db, binding);
+      await db.query(
+        `
+        DELETE FROM public.oidc_login_transactions WHERE browser_binding_hash = ANY($1::text[])
+      `,
+        [bindings],
+      );
+      await db.query(
+        `
+        UPDATE public.auth_sessions SET revoked_at = clock_timestamp()
+        WHERE browser_binding_hash = ANY($1::text[]) AND revoked_at IS NULL
+      `,
+        [bindings],
+      );
+    });
   }
 }

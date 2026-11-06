@@ -175,14 +175,16 @@ Account routes are disabled by default. Each app opts in at server startup with
 AIDA are not mounted. See the [pilot runbook](docs/operations/cilogon-pilot.md)
 for configuration, database grants, and local acceptance.
 
-| Endpoint                            | Description                                                      |
-| ----------------------------------- | ---------------------------------------------------------------- |
-| `GET /api/v1/auth/cilogon/login`    | Start a same-origin browser sign-in and redirect to CILogon.     |
-| `GET /api/v1/auth/cilogon/callback` | Finish sign-in; redirect to `/my-learning` or a sanitized error. |
-| `POST /api/v1/auth/logout`          | Revoke the session and clear the cookie; idempotent `204`.       |
-| `GET /api/v1/me`                    | Return `id`, `username`, nullable `email`, and `role`, or `401`. |
+| Endpoint                            | Description                                                                        |
+| ----------------------------------- | ---------------------------------------------------------------------------------- |
+| `GET /api/v1/auth/cilogon/login`    | Start a same-origin browser sign-in and redirect to CILogon.                       |
+| `GET /api/v1/auth/cilogon/callback` | Finish sign-in; redirect to `/my-learning` or a sanitized error.                   |
+| `POST /api/v1/auth/logout`          | Revoke the session and clear the cookie; idempotent `204`.                         |
+| `GET /api/v1/me`                    | Return `id`, `username`, nullable `email`, `role`, and `sessionContext`, or `401`. |
 
-Account mutations require the exact browser `Origin`. Sessions expire after two
+Account mutations require the exact browser `Origin`. Private learner calls and
+logout with a valid session cookie require the matching `X-Learning-Hub-Session`
+value from `/me`, or return `409` before acting. Sessions expire after two
 idle hours or 24 absolute hours. Only successful learner mutations and successful
 private GETs marked with `X-Learning-Hub-Activity: 1` reset the idle timer.
 `/me` and public requests never reset it.
