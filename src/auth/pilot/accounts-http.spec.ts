@@ -186,7 +186,9 @@ describe('pilot login and callback', () => {
 
   it('registers the cancellable login before calling the provider', async () => {
     const { controller, oidc, store } = setup();
-    const http = fixture({ headers: { cookie: `__Host-oidc-login=${binding}` } });
+    const http = fixture({
+      headers: { cookie: `__Host-oidc-login=${binding}` },
+    });
     await controller.login(http.request, http.res);
     expect(store.startAttempt).toHaveBeenCalledWith(
       expect.any(String),
