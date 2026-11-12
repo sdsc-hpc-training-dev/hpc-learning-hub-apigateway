@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { DataSource, EntityManager, In, QueryFailedError } from 'typeorm';
 import { TrainingMaterial } from '../../database/entities/catalog.entity';
+import { SnapshotStatus } from '../../database/entities/persistence.enums';
 import {
   PersonalLearningPath,
   PersonalPathItem,
@@ -43,7 +44,7 @@ export class MyLearningRepository {
   ): Promise<PersonalLearningPath> {
     return this.dataSource.transaction(async (manager) => {
       const items = input.items ?? [];
-      await this.validateMaterials(manager, ownerUserId, items);
+      await this.validateMaterials(manager, items);
       const paths = manager.getRepository(PersonalLearningPath);
       const path = await paths.save(
         paths.create({
@@ -70,8 +71,17 @@ export class MyLearningRepository {
       });
       if (!path) return null;
       if (input.items !== undefined) {
-        await this.validateMaterials(manager, ownerUserId, input.items);
-        await manager.getRepository(PersonalPathItem).delete({ pathId: id });
+        const pathItems = manager.getRepository(PersonalPathItem);
+        const existing = new Set(
+          (await pathItems.find({ where: { pathId: id } })).map(
+            (item) => item.materialId,
+          ),
+        );
+        await this.validateMaterials(
+          manager,
+          input.items.filter((item) => !existing.has(item.materialId)),
+        );
+        await pathItems.delete({ pathId: id });
         path.items = await this.insertItems(manager, id, input.items);
       } else {
         path.items = await manager
@@ -134,31 +144,21 @@ export class MyLearningRepository {
 
   private async validateMaterials(
     manager: EntityManager,
-    userId: string,
     items: PersonalPathItemDto[],
   ): Promise<void> {
     if (!items.length) return;
 
-    const materialIds = [...new Set(items.map((item) => item.materialId))];
-    const bookmarks = await manager.getRepository(Bookmark).find({
-      where: {
-        userId: userId,
-        materialId: In(materialIds),
-      },
-      select: { materialId: true },
-    });
-
-    if (bookmarks.length !== materialIds.length) {
-      throw new BadRequestException(
-        'Learning paths can only contain your bookmarked materials',
-      );
-    }
     const materials = await manager.getRepository(TrainingMaterial).find({
-      where: { id: In(items.map((item) => item.materialId)) },
+      where: {
+        id: In(items.map((item) => item.materialId)),
+        snapshot: { status: SnapshotStatus.ACTIVE },
+      },
       select: { id: true },
     });
     if (materials.length !== items.length) {
-      throw new BadRequestException('One or more material IDs are invalid');
+      throw new BadRequestException(
+        'One or more materials are not in the active catalog',
+      );
     }
   }
 

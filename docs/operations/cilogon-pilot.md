@@ -38,9 +38,11 @@
   a failed post-handler touch does not roll back a committed learner write.
 - Eligibility uses a signature-checked CILogon ID token and TLS UserInfo whose
   subject matches the token. Only the exact UCSD IdP is accepted; affiliation
-  and email claims do not affect eligibility. Request only
-  `openid org.cilogon.userinfo`. New accounts are linked by issuer and subject
-  only, with opaque usernames, null email, and the database's LEARNER default.
+  and email claims do not affect eligibility. Request
+  `openid org.cilogon.userinfo email`; the optional email from CILogon is shown
+  privately in My Learning, never used to link accounts or assign roles. New
+  accounts are linked by issuer and subject only, with opaque usernames and
+  the database's LEARNER default.
   Legacy password accounts are never auto-linked, even if an email matches.
   The pilot cannot issue or use sessions for elevated roles.
 - Account responses are no-store and no-referrer. Disable/redact proxy,
@@ -64,11 +66,19 @@
 
 ## Database and operator procedure
 
+The local profile candidate also requires the additive
+`CreateLearnerProfiles1794009600000` migration and
+`docs/operations/cilogon-profile-runtime-grants.sql` with the same restricted
+runtime role. Apply both to the disposable database before starting accounts.
+Review ingestion ledger compatibility and the new profile grants before any
+production migration. Do not use application rollback to drop profile rows.
+
 1. On an approved restored copy, confirm the expected production baseline ledger
    and compare protected-table row counts before and after. Use the release's
    normal owner/migration credential, not the Gateway runtime identity.
-   `npm run migration:show` should show only
-   `CilogonPilot1793952000000` pending on the prepared UX baseline.
+   `npm run migration:show` should show only the reviewed pending migrations
+   on the prepared UX baseline: `CilogonPilot1793952000000` and, for the
+   profile candidate, `CreateLearnerProfiles1794009600000`.
 2. Apply `npm run migration:run` with the reviewed release code. Verify the
    exact replacement ledger name and timestamp `1793952000000`. Do **not** apply
    `CILogonUpdate1791955721334`. Unexpected prior CILogon schema/ledger must be
@@ -148,6 +158,7 @@ docker exec cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v ON_ERR
 # Disposable fixture only. Production PUBLIC/TEMP mitigation is coordinated separately.
 docker exec cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v ON_ERROR_STOP=1 -c "REVOKE TEMPORARY ON DATABASE cilogon_pilot_test FROM PUBLIC;"
 Get-Content -Raw docs/operations/cilogon-pilot-runtime-grants.sql | docker exec -i cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v runtime_role=cilogon_pilot_runtime -f -
+Get-Content -Raw docs/operations/cilogon-profile-runtime-grants.sql | docker exec -i cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v runtime_role=cilogon_pilot_runtime -f -
 docker exec cilogon-pilot-local psql -U postgres -d cilogon_pilot_test -v ON_ERROR_STOP=1 -c "GRANT USAGE ON SCHEMA public TO cilogon_pilot_operator; GRANT SELECT (id, role), UPDATE (role, updated_at) ON public.users TO cilogon_pilot_operator; GRANT SELECT (user_id, revoked_at), UPDATE (revoked_at) ON public.auth_sessions TO cilogon_pilot_operator; GRANT INSERT (target_user_id, previous_role, new_role, ticket) ON public.account_role_audit TO cilogon_pilot_operator;"
 docker exec cilogon-pilot-local psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE cilogon_pilot_migration_test;"
 

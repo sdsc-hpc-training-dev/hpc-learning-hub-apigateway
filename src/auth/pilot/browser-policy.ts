@@ -9,6 +9,7 @@ const accountPrefix =
 const learnerPaths = ['/api/v1/me/bookmarks', '/api/v1/me/learning-paths'];
 const exactAccountPaths = new Set([
   '/api/v1/me',
+  '/api/v1/me/profile',
   '/api/v1/auth/cilogon/login',
   callbackPath,
   '/api/v1/auth/logout',

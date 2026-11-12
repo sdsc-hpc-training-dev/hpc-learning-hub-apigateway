@@ -98,7 +98,7 @@ run('CILogon pilot with the restricted database login', () => {
       `
       INSERT INTO public.catalog_snapshots
         (id, schema_version, bucket_object_key, object_sha256, file_checksums, entity_counts, relationship_counts, status)
-      VALUES ($1, 'test', $1, 'test', '{}', '{}', '{}', 'RECEIVED')
+      VALUES ($1, 'test', $1, 'test', '{}', '{}', '{}', 'ACTIVE')
     `,
       [fixture],
     );
@@ -125,6 +125,7 @@ run('CILogon pilot with the restricted database login', () => {
                 code === 'other-idp'
                   ? 'http://google.com/accounts/o8/id'
                   : 'urn:mace:incommon:ucsd.edu',
+              email: code === 'profile-a' ? 'learner@example.test' : undefined,
             },
           );
           if (pauseExchange?.code === code) {
@@ -191,6 +192,72 @@ run('CILogon pilot with the restricted database login', () => {
     );
     return sessionCookie;
   }
+
+  it('stores only the current learner profile and keeps CILogon email read-only', async () => {
+    const a = await signIn('profile-a');
+    const b = await signIn('profile-b');
+    const path = `${prefix}/me/profile`;
+    const get = (sessionCookie: string) =>
+      api()
+        .get(path)
+        .set('Cookie', sessionCookie)
+        .set(contextHeader, contexts.get(sessionCookie)!);
+    const patch = (sessionCookie: string) =>
+      api()
+        .patch(path)
+        .set('Origin', origin)
+        .set('Cookie', sessionCookie)
+        .set(contextHeader, contexts.get(sessionCookie)!);
+
+    await api().get(path).expect(401);
+    await get(a).expect('Cache-Control', 'private, no-store').expect(200, {
+      displayName: null,
+      email: 'learner@example.test',
+      topics: [],
+      setupComplete: false,
+    });
+    await patch(a)
+      .set('Origin', 'https://elsewhere.test')
+      .send({ displayName: 'X', topics: [] })
+      .expect(403);
+    await patch(a)
+      .send({ displayName: 'X', topics: [], email: 'forged@example.test' })
+      .expect(400);
+    await patch(a)
+      .send({ displayName: 'X', topics: [], userId: 'someone-else' })
+      .expect(400);
+    await patch(a).send({ displayName: '  ', topics: [] }).expect(400);
+    await patch(a)
+      .send({ displayName: 'X', topics: ['unknown-topic'] })
+      .expect(400);
+    await patch(a)
+      .send({ displayName: '  My name  ', topics: ['containers'] })
+      .expect(200, {
+        displayName: 'My name',
+        email: 'learner@example.test',
+        topics: ['containers'],
+        setupComplete: true,
+      });
+    const again = await signIn('profile-a');
+    await get(again).expect(200, {
+      displayName: 'My name',
+      email: 'learner@example.test',
+      topics: ['containers'],
+      setupComplete: true,
+    });
+    await get(b).expect(200, {
+      displayName: null,
+      email: null,
+      topics: [],
+      setupComplete: false,
+    });
+    await patch(b).send({ displayName: null, topics: [] }).expect(200, {
+      displayName: null,
+      email: null,
+      topics: [],
+      setupComplete: true,
+    });
+  });
 
   async function session(sessionCookie: string) {
     const result = (await owner.query(
@@ -601,12 +668,20 @@ run('CILogon pilot with the restricted database login', () => {
     expect(bookmarks.body).toEqual([
       expect.objectContaining({ materialId: fixture }),
     ]);
+    const libraryOnly = `${fixture}-library`;
+    await owner.query(
+      "INSERT INTO public.training_materials (id, snapshot_id, title) VALUES ($1, $2, 'Library fixture')",
+      [libraryOnly, fixture],
+    );
     const created = await api()
       .post(`${prefix}/me/learning-paths`)
       .set('Cookie', a)
       .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
-      .send({ title: 'Pilot', items: [{ materialId: fixture, position: 0 }] })
+      .send({
+        title: 'Pilot',
+        items: [{ materialId: libraryOnly, position: 0 }],
+      })
       .expect(201);
     const path = `${prefix}/me/learning-paths/${(created.body as { id: string }).id}`;
     const before = await session(b);
@@ -637,6 +712,13 @@ run('CILogon pilot with the restricted database login', () => {
       .set('Origin', origin)
       .send({ title: 'Updated' })
       .expect(200);
+    await api()
+      .patch(path)
+      .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
+      .set('Origin', origin)
+      .send({ items: [{ materialId: 'not-in-catalog', position: 0 }] })
+      .expect(400);
     await api()
       .get(path)
       .set('Cookie', a)

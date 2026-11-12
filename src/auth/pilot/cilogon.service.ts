@@ -1,4 +1,5 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { isEmail } from 'class-validator';
 import type * as oidc from 'openid-client';
 import { BrowserPolicy } from './browser-policy';
 
@@ -14,6 +15,7 @@ interface LoginParameters {
 export interface PilotIdentity {
   issuer: typeof cilogonIssuer;
   subject: string;
+  email?: string;
 }
 
 export function requireUcsdIdentity(
@@ -22,6 +24,7 @@ export function requireUcsdIdentity(
     iss?: unknown;
     sub?: unknown;
     idp?: unknown;
+    email?: unknown;
   },
 ): PilotIdentity {
   if (
@@ -34,7 +37,14 @@ export function requireUcsdIdentity(
   )
     throw new UnauthorizedException();
 
-  return { issuer: claims.iss, subject: claims.sub };
+  const email = profile.email;
+  return {
+    issuer: claims.iss,
+    subject: claims.sub,
+    ...(typeof email === 'string' && email.length <= 254 && isEmail(email)
+      ? { email }
+      : {}),
+  };
 }
 
 @Injectable()
@@ -71,7 +81,7 @@ export class CilogonClientService {
     return client.buildAuthorizationUrl(await this.getConfiguration(), {
       response_type: 'code',
       redirect_uri: this.browser.callbackUrl().href,
-      scope: 'openid org.cilogon.userinfo',
+      scope: 'openid org.cilogon.userinfo email',
       selected_idp: ucsdIdp,
       state: input.state,
       nonce: input.nonce,

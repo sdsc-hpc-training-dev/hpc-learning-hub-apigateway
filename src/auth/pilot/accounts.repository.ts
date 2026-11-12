@@ -149,7 +149,14 @@ export class AccountsRepository implements OnModuleInit {
       `,
         [userId, tokenHash, browserBindingHash],
       );
-      return sessions[0]?.expires_at;
+      const expiresAt = sessions[0]?.expires_at;
+      if (!expiresAt) return undefined;
+      await db.query(
+        `INSERT INTO public.learner_profiles (user_id, email) VALUES ($1, $2)
+         ON CONFLICT (user_id) DO UPDATE SET email = EXCLUDED.email`,
+        [userId, identity.email ?? null],
+      );
+      return expiresAt;
     });
   }
 

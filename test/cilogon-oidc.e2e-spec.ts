@@ -140,7 +140,9 @@ run('real OIDC client with a locally signed fake provider', () => {
     const service = new CilogonClientService(new BrowserPolicy());
     const url = await service.buildLoginUrl(input);
     expect(url.origin).toBe(cilogonIssuer);
-    expect(url.searchParams.get('scope')).toBe('openid org.cilogon.userinfo');
+    expect(url.searchParams.get('scope')).toBe(
+      'openid org.cilogon.userinfo email',
+    );
     expect(url.searchParams.get('selected_idp')).toBe(
       'urn:mace:incommon:ucsd.edu',
     );
