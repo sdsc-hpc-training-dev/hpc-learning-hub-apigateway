@@ -66,6 +66,31 @@
 
 ## Database and operator procedure
 
+### December 7 integration candidate
+
+This branch integrates the learner pilot with the current public bug-report
+release. It is not approved for production. Keep `ENABLE_ACCOUNTS=false` on
+public services and enable it only on the isolated private pilot.
+
+The reviewed migration set includes `CreateBugReports1794528000000` as well as
+the pilot and learner-profile migrations. A public database upgraded later
+will record bug reports before the pilot/profile migrations; a fresh database
+will record them in timestamp order. Do not reorder or rewrite applied ledger
+rows to match a fresh database. Ingestion must accept the exact reviewed
+sequences and continue to deny access to profiles, sessions, and reports.
+
+Apply the insert-only bug-report grant from the updated pilot runtime grant
+script after all tables exist. The private runtime must still be unable to
+read, edit, or delete reports. Do not reuse the public runtime or owner login.
+
+The local rehearsal uses disposable PostgreSQL 16.15/pgvector 0.8.2 and pinned
+Linux Node 22.23.5. It covers the actual combined schema, preservation of
+pre-existing reports, profile and path access, logout, and invalid OIDC tokens.
+The Train SSH jump was unavailable during integration; its current pilot
+containers, database, grants, proxy, client registration, and secrets still
+require a read-only preflight before updating that pilot. Do not run an old
+pilot updater against these images or apply migrations to production.
+
 The local profile candidate also requires the additive
 `CreateLearnerProfiles1794009600000` migration and
 `docs/operations/cilogon-profile-runtime-grants.sql` with the same restricted
