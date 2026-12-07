@@ -59,6 +59,27 @@ async function rejectMigration(
   }
 }
 
+async function seedPublicBaseline(baseline: DataSource): Promise<void> {
+  await baseline.query(`
+      INSERT INTO public.bug_reports (id, title, description)
+      VALUES (gen_random_uuid(), 'Pre-pilot report', 'Retain this public report through the authentication migration')
+    `);
+  await baseline.query(`
+      WITH u AS (
+        INSERT INTO public.users (email, username, password_hash, role)
+        VALUES ('legacy@example.test', 'legacy', 'legacy-hash', 'MAINTAINER') RETURNING id
+      ), s AS (
+        INSERT INTO public.auth_sessions (user_id, token_hash, expires_at)
+        SELECT id, 'legacy-session', now() + interval '1 day' FROM u
+      ), c AS (
+        INSERT INTO public.auth_challenges (user_id, purpose, code_hash, expires_at)
+        SELECT id, 'LOGIN', 'legacy-challenge', now() + interval '1 day' FROM u
+      )
+      INSERT INTO public.personal_learning_paths (owner_user_id, title)
+      SELECT id, 'Legacy Path' FROM u
+    `);
+}
+
 run('release migration on the baseline schema', () => {
   const baseline = new DataSource({
     ...connection,
@@ -73,24 +94,7 @@ run('release migration on the baseline schema', () => {
     if (!connection.port) throw new Error('Use the local migration fixture');
     await baseline.initialize();
     await baseline.runMigrations();
-    await baseline.query(`
-      INSERT INTO public.bug_reports (id, title, description)
-      VALUES (gen_random_uuid(), 'Pre-pilot report', 'Retain this public report through the authentication migration')
-    `);
-    await baseline.query(`
-      WITH u AS (
-        INSERT INTO public.users (email, username, password_hash, role)
-        VALUES ('legacy@example.test', 'legacy', 'legacy-hash', 'MAINTAINER') RETURNING id
-      ), s AS (
-        INSERT INTO public.auth_sessions (user_id, token_hash, expires_at)
-        SELECT id, 'legacy-session', now() + interval '1 day' FROM u
-      ), c AS (
-        INSERT INTO public.auth_challenges (user_id, purpose, code_hash, expires_at)
-        SELECT id, 'LOGIN', 'legacy-challenge', now() + interval '1 day' FROM u
-      )
-      INSERT INTO public.personal_learning_paths (owner_user_id, title)
-      SELECT id, 'Legacy Path' FROM u
-    `);
+    await seedPublicBaseline(baseline);
   });
   afterAll(async () => {
     if (release.isInitialized) await release.destroy();
