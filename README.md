@@ -306,7 +306,7 @@ Run the production build after `npm run build`:
 npm run start:prod
 ```
 
-### Postman API tests
+### Public API contract tests
 
 With PostgreSQL running, migrations applied, and a populated catalog, run:
 
@@ -314,9 +314,17 @@ With PostgreSQL running, migrations applied, and a populated catalog, run:
 npm run test:api
 ```
 
-This runs the anonymous folders in the Postman collection without seeding
-accounts. If the Gateway is already running, use `npm run newman:run`. The
-collection's old private/admin folders are historical. Current account and
+This starts an in-process Gateway and checks all 20 public requests from the
+Postman collection using Jest/Supertest, with accounts and private features off.
+No separately running Gateway or account fixtures are needed. The collection
+remains available for manual Postman use; a hash and request inventory check
+detect changes that need to be reflected in the contract tests.
+
+Newman was removed because its pinned sandbox dependencies have unresolved
+security advisories. `npm run newman:run` remains a compatibility alias for
+`test:api`; it no longer executes Newman or accepts Newman-specific arguments.
+The CI job retains its historical **Newman Tests** required-check name.
+The collection's old private/admin folders are historical. Current account and
 two-user isolation checks are in the [pilot runbook](docs/operations/cilogon-pilot.md).
 
 ## Stop the local services
