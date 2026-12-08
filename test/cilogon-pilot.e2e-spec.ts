@@ -70,10 +70,10 @@ run('CILogon pilot with the restricted database login', () => {
       .post(`${prefix}/bug-reports`)
       .send({ title, description: 'Synthetic local pilot report' })
       .expect(201, { accepted: true });
-    const stored = await owner.query(
+    const stored = (await owner.query(
       'SELECT title FROM public.bug_reports WHERE title = $1',
       [title],
-    );
+    )) as { rows: unknown[] };
     expect(stored.rows).toEqual([{ title }]);
     await expect(
       runtime.query('SELECT title FROM public.bug_reports'),

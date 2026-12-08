@@ -91,14 +91,17 @@ containers, database, grants, proxy, client registration, and secrets still
 require a read-only preflight before updating that pilot. Do not run an old
 pilot updater against these images or apply migrations to production.
 
-Production-only npm audits are clean for both candidates. The full tooling
-audits are not clean: the frontend retains 26 moderate findings; the Gateway
-retains 34 moderate, 12 high, and one critical finding, primarily through
-Newman/Postman's older pinned dependencies. Compatible lockfile fixes were
-applied, but the suggested Newman downgrade was not applied. Review an upstream
-upgrade or a scoped test-runner replacement separately, preserving the API test
-coverage. These findings and the unperformed real UCSD/Duo acceptance prevent
-this candidate from being treated as a production security sign-off.
+Production-only npm audits are clean for both candidates. Newman's vulnerable
+Postman sandbox chain has been removed, not overridden or downgraded. All 20
+public collection requests now have Jest/Supertest contracts, including a
+collection-drift guard and an accounts-off check. The collection itself is
+unchanged. The legacy npm alias and required CI check name are retained.
+
+The full tooling audits are not clean: the frontend retains 26 moderate
+findings; the Gateway retains 27 moderate findings, with no high or critical
+findings in either candidate. These remaining findings and the unperformed
+real UCSD/Duo acceptance prevent this candidate from being treated as a
+production security sign-off.
 
 The local profile candidate also requires the additive
 `CreateLearnerProfiles1794009600000` migration and

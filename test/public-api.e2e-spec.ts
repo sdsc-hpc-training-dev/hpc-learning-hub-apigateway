@@ -123,12 +123,13 @@ function materialsPage(value: unknown) {
   ]);
   expect(['recommended', 'title']).toContain(body.sort);
   expect(body.rankingVersion).toBe('recommended-v1');
-  for (const [value, minimum] of [
+  const bounds: [unknown, number][] = [
     [body.page, 1],
     [body.pageSize, 1],
     [body.total, 0],
     [body.totalPages, 0],
-  ]) {
+  ];
+  for (const [value, minimum] of bounds) {
     expect(typeof value).toBe('number');
     expect(value).toBeGreaterThanOrEqual(minimum);
   }
