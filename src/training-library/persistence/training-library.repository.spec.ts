@@ -296,6 +296,9 @@ integration('Training Library PostgreSQL ranking and pagination', () => {
       pageSize: 10,
     });
     expect(first.total).toBe(12);
+    for (const item of [...first.items, ...second.items]) {
+      expect(item.seriesIds).toEqual(['series']);
+    }
     expect(first.items).toHaveLength(10);
     expect(second.items).toHaveLength(2);
     expect(

@@ -209,6 +209,7 @@ export class TrainingLibraryService {
       id: record.material.id,
       title: record.material.title,
       description: record.material.description,
+      seriesIds: record.seriesIds,
       eventEditions: record.eventEditions
         .map((item) => this.toEventEdition(item))
         .sort((left, right) =>

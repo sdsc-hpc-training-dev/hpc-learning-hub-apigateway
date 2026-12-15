@@ -51,6 +51,7 @@ const materialRecord = (): MaterialRecord => ({
     title: 'HPC Basics',
     description: null,
   }),
+  seriesIds: ['series-1'],
   eventEditions: [
     entity(EventEdition, {
       id: 'event-1',
@@ -232,6 +233,7 @@ describe('TrainingLibraryService material detail', () => {
 
     await expect(service.findMaterial('material-1')).resolves.toMatchObject({
       id: 'material-1',
+      seriesIds: ['series-1'],
       eventEditions: [
         expect.objectContaining({
           startAt: '2026-09-01T10:00:00.000Z',
@@ -414,6 +416,7 @@ interface RepositoryTestContext {
   repository: TrainingLibraryRepository;
   activeSnapshot: { findId: jest.Mock };
   query: MaterialQueryBuilderDouble;
+  seriesQuery: jest.Mock;
   repositories: Map<unknown, EntityRepositoryDouble>;
 }
 
@@ -441,12 +444,13 @@ const repositoryTestContext = (): RepositoryTestContext => {
     repositories.get(entityType),
   );
   const activeSnapshot = { findId: jest.fn() };
+  const seriesQuery = jest.fn();
   const repository = new TrainingLibraryRepository(
-    { getRepository } as unknown as DataSource,
+    { getRepository, query: seriesQuery } as unknown as DataSource,
     activeSnapshot as unknown as ActiveSnapshotQuery,
   );
 
-  return { repository, activeSnapshot, query, repositories };
+  return { repository, activeSnapshot, query, repositories, seriesQuery };
 };
 
 const repositoryFor = (
@@ -463,6 +467,9 @@ const setHydrationResults = (
   record: MaterialRecord,
 ): void => {
   const materialId = record.material.id;
+  context.seriesQuery.mockResolvedValue(
+    record.seriesIds.map((seriesId) => ({ materialId, seriesId })),
+  );
   repositoryFor(context, MaterialTopic).find.mockResolvedValue([
     entity(MaterialTopic, { materialId, topic: record.topics[0]! }),
   ]);
@@ -539,6 +546,10 @@ describe('TrainingLibraryRepository material listing', () => {
     });
 
     expect(result).toEqual({ items: [record], total: 1 });
+    expect(context.seriesQuery).toHaveBeenCalledWith(expect.any(String), [
+      'snapshot-active',
+      ['material-1'],
+    ]);
     expect(context.query.andWhere).toHaveBeenCalledTimes(8);
     expect(context.query.skip).toHaveBeenCalledWith(10);
     expect(context.query.take).toHaveBeenCalledWith(10);
@@ -553,6 +564,7 @@ describe('TrainingLibraryRepository material listing', () => {
       context.repository.findMaterials({ page: 1, pageSize: 20 }),
     ).resolves.toEqual({ items: [], total: 0 });
     expect(context.query.andWhere).not.toHaveBeenCalled();
+    expect(context.seriesQuery).not.toHaveBeenCalled();
     expect(repositoryFor(context, MaterialTopic).find).not.toHaveBeenCalled();
   });
 });

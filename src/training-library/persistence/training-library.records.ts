@@ -29,6 +29,7 @@ export interface MaterialFilters {
 export interface MaterialRecord {
   material: TrainingMaterial;
   eventEditions: EventEdition[];
+  seriesIds: string[];
   topics: Topic[];
   tools: Tool[];
   systems: System[];

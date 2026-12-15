@@ -351,7 +351,7 @@ export class TrainingLibraryRepository {
     const materialIds = materials.map(({ id }) => id);
     if (materialIds.length === 0) return [];
 
-    const [topics, tools, systems, instructors, resources, events] =
+    const [topics, tools, systems, instructors, resources, events, series] =
       await Promise.all([
         this.findMaterialTopics(materialIds, snapshotId),
         this.findMaterialTools(materialIds, snapshotId),
@@ -359,10 +359,14 @@ export class TrainingLibraryRepository {
         this.findMaterialInstructors(materialIds, snapshotId),
         this.findMaterialResources(materialIds, snapshotId),
         this.findMaterialEvents(materialIds, snapshotId),
+        this.findMaterialSeries(materialIds, snapshotId),
       ]);
 
     return materials.map((material) => ({
       material,
+      seriesIds: series
+        .filter((item) => item.materialId === material.id)
+        .map((item) => item.seriesId),
       topics: topics
         .filter((item) => item.materialId === material.id)
         .map((item) => item.topic),
@@ -382,6 +386,18 @@ export class TrainingLibraryRepository {
         .filter((item) => item.materialId === material.id)
         .map((item) => item.eventEdition),
     }));
+  }
+
+  private findMaterialSeries(materialIds: string[], snapshotId: string) {
+    return this.dataSource.query<{ materialId: string; seriesId: string }[]>(
+      `SELECT DISTINCT em.material_id AS "materialId", ese.event_series_id AS "seriesId"
+       FROM event_materials em
+       JOIN event_series_editions ese
+         ON ese.event_edition_id = em.event_edition_id AND ese.snapshot_id = em.snapshot_id
+       WHERE em.snapshot_id = $1 AND em.material_id = ANY($2)
+       ORDER BY 1, 2`,
+      [snapshotId, materialIds],
+    );
   }
 
   private findMaterialTopics(materialIds: string[], snapshotId: string) {
