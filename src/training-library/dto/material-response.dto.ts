@@ -34,6 +34,7 @@ export interface MaterialResponseDto {
   title: string | null;
   description: string | null;
   eventEditions: EventEditionResponseDto[];
+  seriesIds: string[];
   topics: NamedCatalogItemResponseDto[];
   tools: NamedCatalogItemResponseDto[];
   systems: NamedCatalogItemResponseDto[];

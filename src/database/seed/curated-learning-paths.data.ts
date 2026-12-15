@@ -41,6 +41,6 @@ export const curatedLearningPaths: readonly CuratedLearningPathSeed[] = [
       'Basic command-line familiarity and an SDSC account when following the material.',
     estimatedScope: '4 guided steps',
     isPublished: true,
-    materialIds: ['20000013', '20000085', '20000015', '20000070'],
+    materialIds: ['20000013', '20000085', '20000015', '20000071'],
   },
 ];
