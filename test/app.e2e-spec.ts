@@ -13,14 +13,25 @@ describe('AppController (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    app.setGlobalPrefix('api/v1');
     await app.init();
   });
 
-  it('/ (GET)', () => {
+  it('/api/v1 (GET)', () => {
     return request(app.getHttpServer())
-      .get('/')
+      .get('/api/v1')
       .expect(200)
       .expect('Hello World!');
+  });
+
+  it('keeps health available and account endpoints absent with accounts off', async () => {
+    if (process.env.ENABLE_ACCOUNTS === 'true') return;
+    await request(app.getHttpServer()).get('/api/v1/health').expect(200);
+    await request(app.getHttpServer()).get('/api/v1/me').expect(404);
+    await request(app.getHttpServer())
+      .get('/api/v1/auth/cilogon/login')
+      .expect(404);
+    await request(app.getHttpServer()).post('/api/v1/auth/logout').expect(404);
   });
 
   afterEach(async () => {

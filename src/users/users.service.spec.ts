@@ -4,7 +4,7 @@ import { PasswordService } from '../auth/password.service';
 import { UsersRepository } from './persistence/user.repository';
 import { UsersService } from './users.service';
 
-const user: User = {
+const user = {
   id: 'user-id',
   email: 'learner@example.com',
   username: 'learner',
@@ -16,7 +16,7 @@ const user: User = {
   challenges: [],
   personalLearningPaths: [],
   bookmarks: [],
-};
+} satisfies User;
 
 describe('UsersService', () => {
   let repository: jest.Mocked<UsersRepository>;

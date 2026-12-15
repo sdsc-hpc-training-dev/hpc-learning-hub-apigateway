@@ -1,7 +1,7 @@
 import { GUARDS_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { Test, TestingModule } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
-import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
+import { PilotSessionGuard } from '../auth/pilot/pilot-session.guard';
 import { UserRole } from '../database/entities/user.entity';
 import { MyLearningController } from './my-learning.controller';
 import { MyLearningModule } from './my-learning.module';
@@ -57,7 +57,7 @@ describe('MyLearningModule', () => {
     );
     expect(
       Reflect.getMetadata(GUARDS_METADATA, MyLearningController),
-    ).toContain(SessionAuthGuard);
+    ).toContain(PilotSessionGuard);
   });
 
   it('returns an empty array and filters by the authenticated owner', async () => {

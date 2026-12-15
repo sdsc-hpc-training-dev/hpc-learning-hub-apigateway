@@ -12,7 +12,7 @@ import {
   PATH_METADATA,
 } from '@nestjs/common/constants';
 import { RequestMethod } from '@nestjs/common';
-import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
+import { PilotSessionGuard } from '../auth/pilot/pilot-session.guard';
 import { UserRole } from '../database/entities/user.entity';
 import { BookmarksController } from './bookmarks.controller';
 import { AddBookmarkDto } from './dto/add-bookmark.dto';
@@ -51,7 +51,7 @@ it('requires session authentication on every bookmark route', () => {
     'me/bookmarks',
   );
   expect(Reflect.getMetadata(GUARDS_METADATA, BookmarksController)).toContain(
-    SessionAuthGuard,
+    PilotSessionGuard,
   );
   expect(
     // eslint-disable-next-line @typescript-eslint/unbound-method -- Metadata inspection does not invoke the method.
