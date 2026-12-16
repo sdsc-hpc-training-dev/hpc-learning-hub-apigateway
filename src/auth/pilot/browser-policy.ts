@@ -6,15 +6,34 @@ import { sessionCookieName } from '../session-cookie';
 const callbackPath = '/api/v1/auth/cilogon/callback';
 const accountPrefix =
   /^\/api\/v1\/(?:me(?:\/|$)|auth\/(?:cilogon|logout)(?:\/|$))/i;
-const learnerPaths = ['/api/v1/me/bookmarks', '/api/v1/me/learning-paths'];
-const exactAccountPaths = new Set([
-  '/api/v1/me',
-  '/api/v1/me/profile',
-  '/api/v1/auth/cilogon/login',
-  callbackPath,
-  '/api/v1/auth/logout',
-  ...learnerPaths,
+const routes = new Map<string, string[]>([
+  ['/api/v1/me', ['GET', 'HEAD']],
+  ['/api/v1/me/profile', ['GET', 'PATCH']],
+  ['/api/v1/me/profile/verification', ['POST']],
+  ['/api/v1/me/profile/verification/confirm', ['POST']],
+  ['/api/v1/me/collections/query', ['POST']],
+  ['/api/v1/me/bookmarks', ['GET', 'POST']],
+  ['/api/v1/me/learning-paths', ['GET', 'POST']],
+  ['/api/v1/auth/cilogon/login', ['GET']],
+  [callbackPath, ['GET']],
+  ['/api/v1/auth/logout', ['POST']],
 ]);
+const uuid = '[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}';
+const pathItem = new RegExp('^/api/v1/me/learning-paths/' + uuid + '$');
+const publicItem = new RegExp(
+  '^/api/v1/me/collections/publicPath/' + uuid + '$',
+);
+function allowedMethods(path: string): string[] {
+  if (pathItem.test(path)) return ['GET', 'PATCH', 'DELETE'];
+  if (
+    publicItem.test(path) ||
+    /^\/api\/v1\/me\/collections\/material\/[a-zA-Z0-9_-]{1,128}$/.test(path)
+  )
+    return ['PUT'];
+  if (/^\/api\/v1\/me\/bookmarks\/[a-zA-Z0-9_-]{1,128}$/.test(path))
+    return ['DELETE'];
+  return routes.get(path) ?? [];
+}
 const opaqueToken = /^[A-Za-z0-9_-]{43}$/;
 export const loginCookieName = () =>
   process.env.NODE_ENV === 'production' ? '__Host-oidc-login' : 'oidc-login';
@@ -73,21 +92,20 @@ export function enforceAccountPaths(
   const path = request.path;
   if (accountPrefix.test(path)) {
     protectAccountResponse(response);
-    if (
-      !exactAccountPaths.has(path) &&
-      !learnerPaths.some((base) => isLearnerItemPath(path, base))
-    ) {
+    if (!allowedMethods(path).includes(request.method)) {
       response.sendStatus(404);
+      return;
+    }
+    if (
+      ['POST', 'PATCH', 'PUT'].includes(request.method) &&
+      path !== '/api/v1/auth/logout' &&
+      !request.is('application/json')
+    ) {
+      response.sendStatus(415);
       return;
     }
   }
   next();
-}
-
-function isLearnerItemPath(path: string, base: string): boolean {
-  if (!path.startsWith(base + '/')) return false;
-  const item = path.slice(base.length + 1);
-  return item.length > 0 && !item.includes('/');
 }
 
 export function randomToken(): string {

@@ -72,7 +72,7 @@ it('scopes detail reads by both path and owner IDs', async () => {
   await repository.findById('owner-id', 'path-id');
   expect(paths.findOne).toHaveBeenCalledWith({
     where: { id: 'path-id', ownerUserId: 'owner-id' },
-    relations: { items: true },
+    relations: { items: { material: { snapshot: true } } },
   });
 });
 

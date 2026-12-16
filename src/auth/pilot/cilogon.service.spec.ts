@@ -3,7 +3,19 @@ import { cilogonIssuer, requireUcsdIdentity } from './cilogon.service';
 
 const claims = { iss: cilogonIssuer, sub: 'local-subject' };
 const profile = { sub: claims.sub, idp: 'urn:mace:incommon:ucsd.edu' };
-const identity = { issuer: cilogonIssuer, subject: claims.sub };
+const identity = {
+  issuer: cilogonIssuer,
+  subject: claims.sub,
+  institution: profile.idp,
+};
+
+it('refuses conflicting institution evidence and expired claims before provisioning', () => {
+  for (const extra of [{ idp: 'urn:test:other' }, { exp: 1 }, { exp: NaN }]) {
+    expect(() => requireUcsdIdentity({ ...claims, ...extra }, profile)).toThrow(
+      UnauthorizedException,
+    );
+  }
+});
 
 it('accepts verified UCSD SSO without an affiliation or email claim', () => {
   expect(requireUcsdIdentity(claims, profile)).toEqual(identity);

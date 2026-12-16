@@ -126,7 +126,7 @@ describe('pilot browser policy', () => {
     ['/api/v1/auth/cilogon/Callback?code=private', false, true],
     ['/API/v1/me', false, true],
     ['/api/v1/me/bookmarks/', false, true],
-    ['/api/v1/me/bookmarks/CaseSensitiveMaterial', true, true],
+    ['/api/v1/me/bookmarks/CaseSensitiveMaterial', false, true],
     ['/api/v1/auth/cilogon/callback?code=private', true, true],
     ['/api/v1/materials/', true, false],
   ])('only routes canonical account paths: %s', (url, allowed, accountPath) => {
@@ -390,6 +390,7 @@ describe('pilot sessions and activity', () => {
       const { interceptor, store } = setup();
       const http = fixture({
         method,
+        url: '/api/v1/me/bookmarks',
         headers: { 'x-learning-hub-activity': activity },
       });
       if (session)

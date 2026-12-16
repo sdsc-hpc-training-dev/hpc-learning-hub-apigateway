@@ -48,17 +48,24 @@ BEGIN
     ON public.users TO %I', runtime);
   EXECUTE format('GRANT SELECT (issuer, subject, user_id), INSERT (issuer, subject, user_id)
     ON public.auth_identities TO %I', runtime);
-  EXECUTE format('GRANT SELECT (state_hash, browser_binding_hash, nonce, pkce_verifier, expires_at, consumed_at),
-    INSERT (state_hash, browser_binding_hash, nonce, pkce_verifier, expires_at),
+  EXECUTE format('GRANT SELECT (state_hash, browser_binding_hash, nonce, pkce_verifier, expires_at, policy_epoch, consumed_at),
+    INSERT (state_hash, browser_binding_hash, nonce, pkce_verifier, expires_at, policy_epoch),
     UPDATE (consumed_at),
     DELETE ON public.oidc_login_transactions TO %I', runtime);
-  EXECUTE format('GRANT SELECT (id, user_id, token_hash, expires_at, idle_expires_at, last_seen_at, revoked_at, browser_binding_hash),
-    INSERT (user_id, token_hash, expires_at, idle_expires_at, last_seen_at, browser_binding_hash),
+  EXECUTE format('GRANT SELECT (id, user_id, token_hash, expires_at, idle_expires_at, last_seen_at, revoked_at, browser_binding_hash, institution, policy_epoch),
+    INSERT (user_id, token_hash, expires_at, idle_expires_at, last_seen_at, browser_binding_hash, institution, policy_epoch),
     UPDATE (last_seen_at, idle_expires_at, revoked_at) ON public.auth_sessions TO %I', runtime);
   EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.bookmarks, public.personal_path_items TO %I', runtime);
-  EXECUTE format('GRANT SELECT, INSERT, DELETE, UPDATE (title, description, updated_at)
+  EXECUTE format('GRANT SELECT, INSERT, DELETE, UPDATE (title, description, goal, revision, updated_at)
     ON public.personal_learning_paths TO %I', runtime);
   EXECUTE format('GRANT EXECUTE ON FUNCTION public.cilogon_pilot_runtime_ready(name) TO %I', runtime);
+
+  EXECUTE format('GRANT SELECT ON public.pilot_policy TO %I',runtime);
+  EXECUTE format('GRANT SELECT,INSERT,DELETE ON public.public_path_saves TO %I',runtime);
+  EXECUTE format('GRANT SELECT,INSERT ON public.path_operations TO %I',runtime);
+  EXECUTE format('GRANT SELECT (user_id,display_name,email,topics,setup_completed_at,additional_email,address_version,verified_at,revision,preferences,collection_revision,cycle_start,cycle_generation,proof_hash,proof_issued_at,send_window),
+    INSERT (user_id,email,cycle_start,cycle_generation),
+    UPDATE (display_name,email,setup_completed_at,additional_email,address_version,verified_at,revision,preferences,collection_revision,cycle_start,cycle_generation,proof_hash,proof_issued_at,send_window) ON public.learner_profiles TO %I',runtime);
 
   -- The same effective ACL matrix is used by Gateway before mounting accounts.
   IF NOT public.cilogon_pilot_runtime_ready(runtime) THEN

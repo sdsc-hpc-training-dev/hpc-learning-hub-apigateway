@@ -17,8 +17,11 @@ export class LearnerActivityInterceptor implements NestInterceptor {
     const session = request.pilotSession;
     const activity =
       request.method === 'GET'
-        ? request.get('X-Learning-Hub-Activity') === '1'
-        : ['POST', 'PATCH', 'DELETE'].includes(request.method);
+        ? ['/api/v1/me/bookmarks', '/api/v1/me/learning-paths'].includes(
+            request.path,
+          ) && request.get('X-Learning-Hub-Activity') === '1'
+        : request.path !== '/api/v1/me/collections/query' &&
+          ['POST', 'PATCH', 'DELETE', 'PUT'].includes(request.method);
     if (!activity || !session) return next.handle();
 
     return next.handle().pipe(

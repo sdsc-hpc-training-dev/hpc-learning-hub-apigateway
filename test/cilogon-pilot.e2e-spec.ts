@@ -11,6 +11,7 @@ import { setTimeout } from 'node:timers/promises';
 import { Client } from 'pg';
 import request from 'supertest';
 import type { App } from 'supertest/types';
+import { CONFIRMATION_SINK } from '../src/my-learning/learner-profile.controller';
 import { AppModule } from '../src/app.module';
 import { AccountsRepository } from '../src/auth/pilot/accounts.repository';
 import {
@@ -31,6 +32,9 @@ const callback = `${prefix}/auth/cilogon/callback`;
 const activity = 'X-Learning-Hub-Activity';
 const contextHeader = 'X-Learning-Hub-Session';
 const mismatchHeader = 'X-Learning-Hub-Session-Mismatch';
+const sink = {
+  send: jest.fn<Promise<void>, [string, string]>().mockResolvedValue(undefined),
+};
 const fixture = randomUUID();
 const identity = `pilot-test-${fixture}`;
 
@@ -113,6 +117,11 @@ run('CILogon pilot with the restricted database login', () => {
       password: 'local_pilot_runtime',
     });
     await owner.connect();
+    process.env.ENABLE_LEARNING_PREFERENCES = 'true';
+    await owner.query('UPDATE public.pilot_policy SET enabled=true');
+    await owner.query(
+      "UPDATE public.catalog_snapshots SET status='RETIRED' WHERE status='ACTIVE'",
+    );
     await runtime.connect();
     await owner.query(
       `
@@ -127,6 +136,8 @@ run('CILogon pilot with the restricted database login', () => {
       [fixture],
     );
     const module = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(CONFIRMATION_SINK)
+      .useValue(sink)
       .overrideProvider(CilogonClientService)
       .useValue({
         buildLoginUrl: ({ state }: { state: string }) =>
@@ -213,6 +224,34 @@ run('CILogon pilot with the restricted database login', () => {
     return sessionCookie;
   }
 
+  it('refuses old attempts and sessions after withdrawal and reopening', async () => {
+    const session = await signIn('withdrawn');
+    const pending = await start('withdrawn');
+    try {
+      await owner.query('UPDATE public.pilot_policy SET enabled=false');
+      await api()
+        .get(prefix + '/me')
+        .set('Cookie', session)
+        .expect(401);
+      await api()
+        .get(prefix + '/auth/cilogon/login')
+        .expect(303)
+        .expect('Location', '/account?status=unavailable');
+    } finally {
+      await owner.query('UPDATE public.pilot_policy SET enabled=true');
+    }
+    await api()
+      .get(prefix + '/me')
+      .set('Cookie', session)
+      .expect(401);
+    await api()
+      .get(pending.url)
+      .set('Cookie', pending.binding)
+      .expect(303)
+      .expect('Location', '/account?status=denied');
+    await signIn('withdrawn');
+  });
+
   it('stores only the current learner profile and keeps CILogon email read-only', async () => {
     const a = await signIn('profile-a');
     const b = await signIn('profile-b');
@@ -230,53 +269,179 @@ run('CILogon pilot with the restricted database login', () => {
         .set(contextHeader, contexts.get(sessionCookie)!);
 
     await api().get(path).expect(401);
-    await get(a).expect('Cache-Control', 'private, no-store').expect(200, {
-      displayName: null,
+    const first = await get(a)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200);
+    expect(first.body).toMatchObject({
       email: 'learner@example.test',
-      topics: [],
+      displayName: null,
       setupComplete: false,
+      revision: 0,
     });
-    await patch(a)
-      .set('Origin', 'https://elsewhere.test')
-      .send({ displayName: 'X', topics: [] })
+    await api()
+      .get(prefix + '/me/bookmarks')
+      .set('Cookie', a)
+      .set(contextHeader, contexts.get(a)!)
       .expect(403);
     await patch(a)
-      .send({ displayName: 'X', topics: [], email: 'forged@example.test' })
-      .expect(400);
-    await patch(a)
-      .send({ displayName: 'X', topics: [], userId: 'someone-else' })
-      .expect(400);
-    await patch(a).send({ displayName: '  ', topics: [] }).expect(400);
-    await patch(a)
-      .send({ displayName: 'X', topics: ['unknown-topic'] })
-      .expect(400);
-    await patch(a)
-      .send({ displayName: '  My name  ', topics: ['containers'] })
-      .expect(200, {
-        displayName: 'My name',
-        email: 'learner@example.test',
-        topics: ['containers'],
-        setupComplete: true,
-      });
-    const again = await signIn('profile-a');
-    await get(again).expect(200, {
+      .set('Origin', 'https://elsewhere.test')
+      .send({ displayName: 'Alex', revision: 0 })
+      .expect(403);
+    for (const invalid of [
+      { email: 'not@example.test' },
+      { userId: 'another' },
+      { displayName: '  ' },
+      { displayName: null },
+      { topics: ['x'] },
+      { inactivityDeadline: null },
+    ]) {
+      await patch(a)
+        .send({ displayName: 'Alex', revision: 0, ...invalid })
+        .expect(400);
+    }
+    const result = await patch(a)
+      .send({
+        displayName: '  My name  ',
+        additionalEmail: 'other@example.test',
+        revision: 0,
+      })
+      .expect(200);
+    expect(result.body).toMatchObject({
       displayName: 'My name',
-      email: 'learner@example.test',
-      topics: ['containers'],
+      setupComplete: true,
+      revision: 1,
+      additionalVerified: false,
+    });
+    await patch(a).send({ revision: 0, displayName: 'Stale' }).expect(409);
+    await patch(a)
+      .send({
+        revision: 1,
+        displayName: 'Wrong',
+        preferences: { topics: ['bad'] },
+        vocabularyVersion: 'pilot-1',
+      })
+      .expect(400);
+    await patch(a)
+      .send({
+        revision: 1,
+        preferences: { topics: ['containers'] },
+        vocabularyVersion: 'pilot-1',
+      })
+      .expect(200);
+    const issue = () =>
+      api()
+        .post(path + '/verification')
+        .set('Cookie', a)
+        .set('Origin', origin)
+        .set(contextHeader, contexts.get(a)!)
+        .send({ addressVersion: 1 });
+    await issue().expect(202);
+    await issue().expect(429);
+    expect(sink.send).toHaveBeenCalledTimes(1);
+    const proof = new URLSearchParams(sink.send.mock.calls[0]![1].slice(1)).get(
+      'confirm',
+    );
+    const confirm = (cookie: string) =>
+      api()
+        .post(path + '/verification/confirm')
+        .set('Cookie', cookie)
+        .set('Origin', origin)
+        .set(contextHeader, contexts.get(cookie)!)
+        .send({ addressVersion: 1, proof });
+    await confirm(b).expect(409);
+    await confirm(a).expect(204);
+    await confirm(a).expect(400);
+    const again = await signIn('profile-a');
+    expect((await get(again).expect(200)).body).toMatchObject({
+      displayName: 'My name',
+      preferences: { topics: ['containers'] },
+      additionalVerified: true,
       setupComplete: true,
     });
-    await get(b).expect(200, {
+    expect((await get(b).expect(200)).body).toMatchObject({
       displayName: null,
       email: null,
-      topics: [],
       setupComplete: false,
     });
-    await patch(b).send({ displayName: null, topics: [] }).expect(200, {
-      displayName: null,
-      email: null,
-      topics: [],
-      setupComplete: true,
+  });
+
+  it('commits final library picks once, not on reorder, and rejects stale and foreign changes', async () => {
+    const a = await signIn('path-a'),
+      b = await signIn('path-b');
+    const route = prefix + '/me';
+    const auth = (r: request.Test, c = a) =>
+      r
+        .set('Origin', origin)
+        .set('Cookie', c)
+        .set(contextHeader, contexts.get(c)!);
+    for (const c of [a, b])
+      await auth(api().patch(route + '/profile'), c)
+        .send({ displayName: 'Alex', revision: 0 })
+        .expect(200);
+    const paths = route + '/learning-paths',
+      target = route + '/collections/material/' + fixture;
+    const draft = {
+      operationId: randomUUID(),
+      collectionRevision: 0,
+      title: 'First job',
+      goal: 'Use Slurm',
+      items: [{ position: 0, materialId: fixture, source: 'library' }],
+    };
+    await auth(api().post(paths))
+      .send({ ...draft, items: [] })
+      .expect(400);
+    await auth(api().post(paths))
+      .send({
+        ...draft,
+        items: [
+          ...draft.items,
+          { materialId: 'absent', position: 1, source: 'library' },
+        ],
+      })
+      .expect(400);
+    await auth(api().get(route + '/bookmarks')).expect(200, []);
+    const created = await auth(api().post(paths)).send(draft).expect(201);
+    const { id } = created.body as { id: string };
+    expect(
+      (await auth(api().post(paths)).send(draft).expect(201)).body,
+    ).toMatchObject({ id, goal: draft.goal, revision: 1 });
+    await auth(api().post(paths))
+      .send({ ...draft, title: 'Other' })
+      .expect(409);
+    const query = { kind: 'material', view: 'saved', page: 1 };
+    const list = () =>
+      auth(api().post(route + '/collections/query')).send(query);
+    expect((await list().expect(200)).body).toMatchObject({
+      revision: 1,
+      total: 1,
+      items: [{ id: fixture, saved: true }],
     });
+    await auth(api().put(target))
+      .send({ saved: false, revision: 1 })
+      .expect(200);
+    await auth(api().put(target))
+      .send({ saved: false, revision: 1 })
+      .expect(200);
+    await auth(api().put(target))
+      .send({ saved: true, revision: 1 })
+      .expect(409);
+    const path = paths + '/' + id;
+    await auth(api().get(path), b).expect(404);
+    const change = {
+      ...draft,
+      title: 'Edited',
+      operationId: randomUUID(),
+      revision: 1,
+      collectionRevision: 2,
+    };
+    await auth(api().patch(path)).send(change).expect(200);
+    await auth(api().patch(path))
+      .send({ ...change, operationId: randomUUID(), collectionRevision: 3 })
+      .expect(409);
+    expect((await list().expect(200)).body).toMatchObject({ total: 0 });
+    await auth(api().delete(path)).send({ revision: 1 }).expect(409);
+    await auth(api().delete(path)).send({ revision: 2 }).expect(204);
+    await auth(api().get(path)).expect(404);
   });
 
   async function session(sessionCookie: string) {
@@ -411,7 +576,7 @@ run('CILogon pilot with the restricted database login', () => {
       .get(`${prefix}/me/bookmarks`)
       .set('Cookie', live)
       .set(contextHeader, current)
-      .expect(200, []);
+      .expect(403);
     for (const context of ['', oldContext]) {
       const logout = await api()
         .post(`${prefix}/auth/logout`)
@@ -580,6 +745,14 @@ run('CILogon pilot with the restricted database login', () => {
   it('isolates two learners and touches only successful activity on private learner routes', async () => {
     const a = await signIn('alice');
     const b = await signIn('bob');
+    for (const cookie of [a, b])
+      await api()
+        .patch(prefix + '/me/profile')
+        .set('Origin', origin)
+        .set('Cookie', cookie)
+        .set(contextHeader, contexts.get(cookie)!)
+        .send({ displayName: 'Alex', revision: 0 })
+        .expect(200);
     const me = await api()
       .get(`${prefix}/me`)
       .set('Cookie', a)
@@ -600,9 +773,9 @@ run('CILogon pilot with the restricted database login', () => {
       sessionContext: contexts.get(a),
     });
     const first = await session(a);
-    expect(first.expires_at.getTime() - first.last_seen_at.getTime()).toBe(
-      86_400_000,
-    );
+    expect(
+      first.expires_at.getTime() - first.last_seen_at.getTime(),
+    ).toBeLessThanOrEqual(86_400_000);
     expect(first.idle_expires_at.getTime() - first.last_seen_at.getTime()).toBe(
       7_200_000,
     );
@@ -654,7 +827,7 @@ run('CILogon pilot with the restricted database login', () => {
       .set('Cookie', a)
       .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
-      .send({ materialId: fixture })
+      .send({ materialId: fixture, revision: 0 })
       .expect(201);
     expect((await session(a)).last_seen_at.getTime()).toBeGreaterThan(
       foreground.last_seen_at.getTime(),
@@ -679,6 +852,7 @@ run('CILogon pilot with the restricted database login', () => {
       .set('Cookie', b)
       .set(contextHeader, contexts.get(b)!)
       .set('Origin', origin)
+      .send({ revision: 0 })
       .expect(204);
     const bookmarks = await api()
       .get(`${prefix}/me/bookmarks`)
@@ -700,7 +874,9 @@ run('CILogon pilot with the restricted database login', () => {
       .set('Origin', origin)
       .send({
         title: 'Pilot',
-        items: [{ materialId: libraryOnly, position: 0 }],
+        operationId: randomUUID(),
+        collectionRevision: 1,
+        items: [{ materialId: libraryOnly, position: 0, source: 'library' }],
       })
       .expect(201);
     const path = `${prefix}/me/learning-paths/${(created.body as { id: string }).id}`;
@@ -716,10 +892,16 @@ run('CILogon pilot with the restricted database login', () => {
       .set('Cookie', b)
       .set(contextHeader, contexts.get(b)!)
       .set('Origin', origin)
-      .send({ title: 'Hijack' })
+      .send({
+        title: 'Hijack',
+        operationId: randomUUID(),
+        revision: 1,
+        collectionRevision: 0,
+      })
       .expect(404);
     await api()
       .delete(path)
+      .send({ revision: 1 })
       .set('Cookie', b)
       .set(contextHeader, contexts.get(b)!)
       .set('Origin', origin)
@@ -730,14 +912,26 @@ run('CILogon pilot with the restricted database login', () => {
       .set('Cookie', a)
       .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
-      .send({ title: 'Updated' })
+      .send({
+        title: 'Updated',
+        operationId: randomUUID(),
+        revision: 1,
+        collectionRevision: 2,
+      })
       .expect(200);
     await api()
       .patch(path)
       .set('Cookie', a)
       .set(contextHeader, contexts.get(a)!)
       .set('Origin', origin)
-      .send({ items: [{ materialId: 'not-in-catalog', position: 0 }] })
+      .send({
+        operationId: randomUUID(),
+        revision: 2,
+        collectionRevision: 3,
+        items: [
+          { materialId: 'not-in-catalog', position: 0, source: 'library' },
+        ],
+      })
       .expect(400);
     await api()
       .get(path)

@@ -66,7 +66,7 @@ describe('MyLearningModule', () => {
     ).resolves.toEqual([]);
     expect(find).toHaveBeenCalledWith({
       where: { ownerUserId: 'owner-id' },
-      relations: { items: true },
+      relations: { items: { material: { snapshot: true } } },
       order: { updatedAt: 'DESC', id: 'ASC' },
     });
   });

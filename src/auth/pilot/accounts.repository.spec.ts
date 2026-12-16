@@ -9,6 +9,8 @@ it('commits the browser-bound attempt before running expired-row cleanup', async
   ) => {
     await run({
       query: (sql: string) => {
+        if (sql.includes('SELECT epoch'))
+          return Promise.resolve([{ epoch: '1' }]);
         order.push(sql.includes('pg_advisory_xact_lock') ? 'lock' : 'insert');
         return Promise.resolve([]);
       },
@@ -28,5 +30,5 @@ it('commits the browser-bound attempt before running expired-row cleanup', async
     nonce: 'nonce',
     pkceVerifier: 'verifier',
   });
-  expect(order).toEqual(['lock', 'insert', 'commit', 'cleanup']);
+  expect(order).toEqual(['lock', 'lock', 'insert', 'commit', 'cleanup']);
 });

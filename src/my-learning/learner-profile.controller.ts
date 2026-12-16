@@ -1,97 +1,259 @@
 import {
+  BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Get,
+  HttpCode,
+  HttpException,
+  Inject,
+  Optional,
   Patch,
+  Post,
+  Res,
+  ServiceUnavailableException,
   UseGuards,
   UseInterceptors,
+  UnauthorizedException,
 } from '@nestjs/common';
+import type { Response } from 'express';
+import { isEmail } from 'class-validator';
+import { DataSource, type EntityManager } from 'typeorm';
 import {
-  ArrayMaxSize,
-  ArrayUnique,
-  IsArray,
-  IsIn,
-  IsString,
-  Matches,
-  MaxLength,
-  ValidateIf,
-} from 'class-validator';
-import { DataSource } from 'typeorm';
-import { CurrentUser } from '../auth/decorators/current-user.decorator';
-import type { CurrentUserIdentity } from '../auth/decorators/current-user.decorator';
+  CurrentUser,
+  type CurrentUserIdentity,
+} from '../auth/decorators/current-user.decorator';
 import { LearnerActivityInterceptor } from '../auth/pilot/learner-activity.interceptor';
 import { PilotSessionGuard } from '../auth/pilot/pilot-session.guard';
+import {
+  randomToken,
+  tokenHash,
+  isOpaqueToken,
+} from '../auth/pilot/browser-policy';
+import { requireEpoch } from '../auth/pilot/institution-policy';
+import { deadline } from '../account-lifecycle/lifecycle';
+import { preferredName, applyPreferences, retryAfter } from './profile-policy';
+import {
+  normalizeName,
+  validName,
+  vocabularyVersion,
+  vocabulary,
+  type Choices,
+} from './vocabulary';
 
-const topics = [
-  'hpc-basics',
-  'batch-jobs',
-  'gpu-computing',
-  'containers',
-  'data-management',
-  'machine-learning',
-] as const;
-type Topic = (typeof topics)[number];
-
-export class LearnerProfileInput {
-  @ValidateIf((_input: unknown, value: unknown) => value !== null)
-  @IsString()
-  @MaxLength(80)
-  @Matches(/^[^\p{Cc}]*$/u)
-  @Matches(/\S/u)
-  displayName!: string | null;
-
-  @IsArray()
-  @ArrayMaxSize(topics.length)
-  @ArrayUnique()
-  @IsIn(topics, { each: true })
-  topics!: Topic[];
+export const CONFIRMATION_SINK = Symbol('confirmation-sink');
+interface Sink {
+  send(address: string, fragment: string): Promise<void>;
 }
-
-interface LearnerProfile {
-  displayName: string | null;
+interface Row {
+  display_name: string | null;
+  setup_completed_at: Date | null;
   email: string | null;
-  topics: Topic[];
-  setupComplete: boolean;
+  additional_email: string | null;
+  address_version: number;
+  verified_at: Date | null;
+  revision: number;
+  cycle_start: Date | null;
+  preferences: Choices;
+  topics: string[];
+  send_window: Date[];
+  now: Date;
 }
-
-const fields = `display_name AS "displayName", email, topics,
-  setup_completed_at IS NOT NULL AS "setupComplete"`;
-
+function enabled() {
+  return process.env.ENABLE_LEARNING_PREFERENCES === 'true';
+}
+function choices(row: Row): Choices {
+  return {
+    topics: row.topics.filter((k) => Object.hasOwn(vocabulary.topics, k)),
+    ...row.preferences,
+  };
+}
+function project(row: Row) {
+  const displayName = normalizeName(row.display_name ?? '');
+  return {
+    displayName: validName(displayName) ? displayName : null,
+    email: row.email,
+    additionalEmail: row.additional_email,
+    addressVersion: row.address_version,
+    additionalVerified: !!row.verified_at,
+    revision: row.revision,
+    setupComplete: !!row.setup_completed_at && validName(displayName),
+    inactivityDeadline: row.cycle_start ? deadline(row.cycle_start) : null,
+    preferencesAvailable: enabled(),
+    vocabularyVersion,
+    preferences: enabled() ? choices(row) : {},
+  };
+}
+export function bodyFields(
+  input: unknown,
+  allowed: string[],
+): Record<string, unknown> {
+  if (
+    !input ||
+    typeof input !== 'object' ||
+    Array.isArray(input) ||
+    Object.keys(input).some((k) => !allowed.includes(k))
+  )
+    throw new BadRequestException();
+  return input as Record<string, unknown>;
+}
+async function read(db: EntityManager, id: string, lock = false): Promise<Row> {
+  const rows: Row[] = await db.query(
+    `SELECT display_name,email,topics,setup_completed_at,additional_email,
+ address_version,verified_at,revision,cycle_start,preferences,send_window,clock_timestamp() AS now
+ FROM public.learner_profiles WHERE user_id=$1 ` + (lock ? 'FOR UPDATE' : ' '),
+    [id],
+  );
+  if (!rows[0]) throw new UnauthorizedException();
+  return rows[0];
+}
 @Controller('me/profile')
 @UseGuards(PilotSessionGuard)
 @UseInterceptors(LearnerActivityInterceptor)
 export class LearnerProfileController {
-  constructor(private readonly database: DataSource) {}
-
+  constructor(
+    private readonly database: DataSource,
+    @Optional() @Inject(CONFIRMATION_SINK) private readonly sink?: Sink,
+  ) {}
   @Get()
-  async get(@CurrentUser() user: CurrentUserIdentity): Promise<LearnerProfile> {
-    const rows: LearnerProfile[] = await this.database.query(
-      `SELECT ${fields} FROM public.learner_profiles WHERE user_id = $1`,
-      [user.id],
-    );
-    return (
-      rows[0] ?? {
-        displayName: null,
-        email: null,
-        topics: [],
-        setupComplete: false,
-      }
-    );
+  async get(@CurrentUser() user: CurrentUserIdentity) {
+    return project(await read(this.database.manager, user.id));
   }
 
   @Patch()
-  async save(
+  save(@CurrentUser() user: CurrentUserIdentity, @Body() raw: unknown) {
+    const body = bodyFields(raw, [
+      'revision',
+      'displayName',
+      'additionalEmail',
+      'preferences',
+      'vocabularyVersion',
+    ]);
+    if (
+      !Number.isSafeInteger(body.revision) ||
+      ![body.displayName, body.additionalEmail, body.preferences].some(
+        (v) => v !== undefined,
+      )
+    )
+      throw new BadRequestException();
+    return this.database.transaction(async (db) => {
+      await requireEpoch(db);
+      const previous = await read(db, user.id, true);
+      if (previous.revision !== body.revision) throw new ConflictException();
+      const name = preferredName(
+        body.displayName === undefined
+          ? previous.display_name
+          : body.displayName,
+      );
+      let additional = previous.additional_email;
+      if (body.additionalEmail !== undefined) {
+        if (
+          body.additionalEmail !== null &&
+          typeof body.additionalEmail !== 'string'
+        )
+          throw new BadRequestException();
+        additional = body.additionalEmail?.trim() || null;
+        if (additional && (additional.length > 254 || !isEmail(additional)))
+          throw new BadRequestException();
+      }
+      if (
+        body.preferences !== undefined &&
+        (!enabled() || !project(previous).setupComplete)
+      )
+        throw new ConflictException();
+      const prefs =
+        body.preferences === undefined
+          ? previous.preferences
+          : applyPreferences(
+              previous.preferences,
+              body.preferences,
+              body.vocabularyVersion,
+            );
+      const changed = additional !== previous.additional_email;
+      await db.query(
+        `UPDATE public.learner_profiles SET display_name=$2,additional_email=$3,
+ setup_completed_at=coalesce(setup_completed_at,clock_timestamp()),revision=revision+1,
+ preferences=$4,address_version=address_version+CASE WHEN $5 THEN 1 ELSE 0 END,
+ verified_at=CASE WHEN $5 THEN NULL ELSE verified_at END,
+ proof_hash=CASE WHEN $5 THEN NULL ELSE proof_hash END,
+ proof_issued_at=CASE WHEN $5 THEN NULL ELSE proof_issued_at END WHERE user_id=$1`,
+        [user.id, name, additional, prefs, changed],
+      );
+      return project(await read(db, user.id));
+    });
+  }
+
+  @Post('verification')
+  @HttpCode(202)
+  async issue(
     @CurrentUser() user: CurrentUserIdentity,
-    @Body() input: LearnerProfileInput,
-  ): Promise<LearnerProfile> {
-    const rows: LearnerProfile[] = await this.database.query(
-      `INSERT INTO public.learner_profiles (user_id, display_name, topics, setup_completed_at)
-       VALUES ($1, $2, $3, statement_timestamp())
-       ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name,
-         topics = EXCLUDED.topics, setup_completed_at = EXCLUDED.setup_completed_at
-       RETURNING ${fields}`,
-      [user.id, input.displayName?.trim() ?? null, input.topics],
-    );
-    return rows[0]!;
+    @Body() raw: unknown,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const { addressVersion } = bodyFields(raw, ['addressVersion']);
+    if (!this.sink) throw new ServiceUnavailableException();
+    const token = randomToken();
+    const address = await this.database.transaction(async (db) => {
+      await requireEpoch(db);
+      const row = await read(db, user.id, true);
+      if (
+        !row.additional_email ||
+        row.verified_at ||
+        row.address_version !== addressVersion ||
+        !project(row).setupComplete
+      )
+        throw new ConflictException();
+      const time: { now: Date }[] = await db.query(
+        'SELECT clock_timestamp() AS now',
+      );
+      const now = time[0]!.now;
+      const wait = retryAfter(row.send_window, now.getTime());
+      if (wait) {
+        response.set('Retry-After', String(wait));
+        throw new HttpException('Try again later', 429);
+      }
+      await db.query(
+        `UPDATE public.learner_profiles SET proof_hash=$2,proof_issued_at=$3,
+ send_window=array_append(ARRAY(SELECT t FROM unnest(send_window) t WHERE t>$3::timestamptz-interval '1 hour'),$3)
+ WHERE user_id=$1`,
+        [user.id, tokenHash(token), now],
+      );
+      return row.additional_email;
+    });
+    try {
+      await this.sink.send(
+        address,
+        '#confirm=' + token + '&version=' + String(addressVersion),
+      );
+    } catch {
+      throw new ServiceUnavailableException();
+    }
+  }
+
+  @Post('verification/confirm')
+  @HttpCode(204)
+  async confirm(
+    @CurrentUser() user: CurrentUserIdentity,
+    @Body() raw: unknown,
+  ) {
+    const { addressVersion, proof } = bodyFields(raw, [
+      'addressVersion',
+      'proof',
+    ]);
+    if (typeof proof !== 'string' || !isOpaqueToken(proof))
+      throw new BadRequestException();
+    await this.database.transaction(async (db) => {
+      await requireEpoch(db);
+      const row = await read(db, user.id, true);
+      if (row.address_version !== addressVersion) throw new ConflictException();
+      const confirmed: unknown[] = await db.query(
+        `WITH consumed AS (
+ UPDATE public.learner_profiles SET verified_at=clock_timestamp(),proof_hash=NULL,proof_issued_at=NULL,revision=revision+1
+ WHERE user_id=$1 AND proof_hash=$2 AND proof_issued_at+interval '1 hour'>clock_timestamp()
+ AND verified_at IS NULL AND additional_email IS NOT NULL RETURNING user_id) SELECT 1 FROM consumed`,
+        [user.id, tokenHash(proof)],
+      );
+      if (!confirmed.length) throw new BadRequestException();
+    });
   }
 }

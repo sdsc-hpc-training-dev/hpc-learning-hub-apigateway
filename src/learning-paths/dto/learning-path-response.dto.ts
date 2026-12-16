@@ -1,6 +1,7 @@
 interface LearningPathMaterialResponseDto {
   id: string;
   title: string | null;
+  iconKey?: string | null;
   description: string | null;
 }
 

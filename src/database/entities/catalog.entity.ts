@@ -1,4 +1,5 @@
 import {
+  VirtualColumn,
   Column,
   Check,
   Entity,
@@ -84,6 +85,11 @@ export class EventEdition extends SnapshotCatalogEntity {
 @Index('IDX_training_materials_snapshot_id', ['snapshotId'])
 @Index('IDX_training_materials_search', { synchronize: false })
 export class TrainingMaterial extends SnapshotCatalogEntity {
+  @VirtualColumn({
+    type: 'text',
+    query: (alias) => `to_jsonb(${alias})->>'icon_key'`,
+  })
+  iconKey?: string | null;
   @Column('text', { nullable: true })
   title!: string | null;
 

@@ -1,3 +1,4 @@
+import type { Collections } from './collections';
 import {
   BadRequestException,
   ConflictException,
@@ -36,20 +37,23 @@ function setup() {
   const service = new MyLearningService(
     repository as unknown as MyLearningRepository,
   );
-  const controller = new BookmarksController(service);
+  const set = jest
+    .fn()
+    .mockResolvedValue({ id: 'material-a', saved: true, revision: 1 });
+  const controller = new BookmarksController(service, {
+    set,
+  } as unknown as Collections);
   const user = { id: 'owner-id', role: UserRole.LEARNER };
   const response = {
     id: bookmark.id,
     materialId: bookmark.materialId,
     createdAt: bookmark.createdAt,
   };
-  return { repository, service, controller, user, response };
+  return { repository, service, controller, user, response, set };
 }
 
 it('requires session authentication on every bookmark route', () => {
-  expect(Reflect.getMetadata(PATH_METADATA, BookmarksController)).toBe(
-    'me/bookmarks',
-  );
+  expect(Reflect.getMetadata(PATH_METADATA, BookmarksController)).toBe('me');
   expect(Reflect.getMetadata(GUARDS_METADATA, BookmarksController)).toContain(
     PilotSessionGuard,
   );
@@ -68,7 +72,7 @@ it('requires session authentication on every bookmark route', () => {
   expect(
     // eslint-disable-next-line @typescript-eslint/unbound-method -- Metadata inspection does not invoke the method.
     Reflect.getMetadata(PATH_METADATA, BookmarksController.prototype.delete),
-  ).toBe(':materialId');
+  ).toBe('bookmarks/:materialId');
   expect(
     Reflect.getMetadata(
       HTTP_CODE_METADATA,
@@ -95,33 +99,39 @@ it('returns an empty list when nothing has been saved', async () => {
   await expect(controller.findAll(user)).resolves.toEqual([]);
 });
 
-it('saves using the current user and returns only public bookmark fields', async () => {
-  const { repository, controller, user, response } = setup();
+it('saves using the current user and requires a revision', async () => {
+  const { set, controller, user } = setup();
+  expect(() => controller.create(user, { materialId: 'material-a' })).toThrow(
+    ConflictException,
+  );
   await expect(
-    controller.create(user, { materialId: 'material-a' }),
-  ).resolves.toEqual(response);
-  expect(repository.addBookmark).toHaveBeenCalledWith(user.id, 'material-a');
+    controller.create(user, { materialId: 'material-a', revision: 0 }),
+  ).resolves.toEqual({ id: 'material-a', saved: true, revision: 1 });
+  expect(set).toHaveBeenCalledWith(user.id, 'material', 'material-a', {
+    saved: true,
+    revision: 0,
+  });
 });
-
-it.each([
-  new NotFoundException('Material not found'),
-  new ConflictException('Material is already saved'),
-])('preserves material lookup and duplicate errors: %s', async (error) => {
-  const { repository, controller, user } = setup();
-  repository.addBookmark.mockRejectedValue(error);
-  await expect(
-    controller.create(user, { materialId: 'material-a' }),
-  ).rejects.toBe(error);
-});
-
+it.each([new NotFoundException(), new ConflictException()])(
+  'preserves lookup and revision errors: %s',
+  async (error) => {
+    const { set, controller, user } = setup();
+    set.mockRejectedValue(error);
+    await expect(
+      controller.create(user, { materialId: 'material-a', revision: 0 }),
+    ).rejects.toBe(error);
+  },
+);
 it('deletes by session owner and material ID and returns no body', async () => {
-  const { repository, controller, user } = setup();
+  const { set, controller, user } = setup();
   await expect(
-    controller.delete(user, { materialId: 'material-a' }),
+    controller.delete(user, 'material-a', { revision: 1 }),
   ).resolves.toBeUndefined();
-  expect(repository.deleteBookmark).toHaveBeenCalledWith(user.id, 'material-a');
+  expect(set).toHaveBeenCalledWith(user.id, 'material', 'material-a', {
+    saved: false,
+    revision: 1,
+  });
 });
-
 const pipe = new ValidationPipe({
   transform: true,
   whitelist: true,

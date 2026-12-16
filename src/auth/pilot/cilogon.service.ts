@@ -1,10 +1,10 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { isEmail } from 'class-validator';
 import type * as oidc from 'openid-client';
+import { ucsdIdp } from './institution-policy';
 import { BrowserPolicy } from './browser-policy';
 
 export const cilogonIssuer = 'https://cilogon.org';
-const ucsdIdp = 'urn:mace:incommon:ucsd.edu';
 
 interface LoginParameters {
   state: string;
@@ -15,11 +15,20 @@ interface LoginParameters {
 export interface PilotIdentity {
   issuer: typeof cilogonIssuer;
   subject: string;
+  institution: typeof ucsdIdp;
   email?: string;
 }
 
+function expired(exp: unknown) {
+  return (
+    exp !== undefined &&
+    (typeof exp !== 'number' ||
+      !Number.isFinite(exp) ||
+      exp <= Date.now() / 1000)
+  );
+}
 export function requireUcsdIdentity(
-  claims: { iss?: unknown; sub?: unknown },
+  claims: { iss?: unknown; sub?: unknown; exp?: unknown; idp?: unknown },
   profile: {
     iss?: unknown;
     sub?: unknown;
@@ -33,6 +42,8 @@ export function requireUcsdIdentity(
     !/^[\x21-\x7e]{1,255}$/.test(claims.sub) ||
     profile.sub !== claims.sub ||
     (profile.iss !== undefined && profile.iss !== claims.iss) ||
+    expired(claims.exp) ||
+    (claims.idp !== undefined && claims.idp !== profile.idp) ||
     profile.idp !== ucsdIdp
   )
     throw new UnauthorizedException();
@@ -40,6 +51,7 @@ export function requireUcsdIdentity(
   const email = profile.email;
   return {
     issuer: claims.iss,
+    institution: ucsdIdp,
     subject: claims.sub,
     ...(typeof email === 'string' && email.length <= 254 && isEmail(email)
       ? { email }

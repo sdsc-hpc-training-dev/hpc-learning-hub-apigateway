@@ -23,7 +23,7 @@ export class MyLearningRepository {
   findByOwner(ownerUserId: string): Promise<PersonalLearningPath[]> {
     return this.dataSource.getRepository(PersonalLearningPath).find({
       where: { ownerUserId },
-      relations: { items: true },
+      relations: { items: { material: { snapshot: true } } },
       order: { updatedAt: 'DESC', id: 'ASC' },
     });
   }
@@ -34,7 +34,7 @@ export class MyLearningRepository {
   ): Promise<PersonalLearningPath | null> {
     return this.dataSource.getRepository(PersonalLearningPath).findOne({
       where: { id, ownerUserId },
-      relations: { items: true },
+      relations: { items: { material: { snapshot: true } } },
     });
   }
 

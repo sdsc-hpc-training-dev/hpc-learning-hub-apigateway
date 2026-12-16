@@ -30,6 +30,7 @@ export interface MaterialResourceResponseDto {
 }
 
 export interface MaterialResponseDto {
+  iconKey?: string | null;
   id: string;
   title: string | null;
   description: string | null;

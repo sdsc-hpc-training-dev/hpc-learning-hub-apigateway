@@ -1,6 +1,7 @@
 import {
   type CanActivate,
   ConflictException,
+  ForbiddenException,
   type ExecutionContext,
   Injectable,
   UnauthorizedException,
@@ -56,6 +57,13 @@ export class PilotSessionGuard implements CanActivate {
     ) {
       response.set('X-Learning-Hub-Session-Mismatch', '1');
       throw new ConflictException('Session context changed');
+    }
+    if (
+      !mode &&
+      !request.path.startsWith('/api/v1/me/profile') &&
+      !(await this.accounts.setupComplete(user.id))
+    ) {
+      throw new ForbiddenException({ reason: 'setup_required' });
     }
     request.currentUser = { id: user.id, role: user.role };
     request.pilotSession = { tokenHash, browserBindingHash, user };

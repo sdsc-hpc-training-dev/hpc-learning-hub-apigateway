@@ -154,6 +154,7 @@ run('real OIDC client with a locally signed fake provider', () => {
     expect(url.searchParams.has('client_secret')).toBe(false);
     await expect(service.exchangeCode(callback(), input)).resolves.toEqual({
       issuer: cilogonIssuer,
+      institution: 'urn:mace:incommon:ucsd.edu',
       subject,
     });
     expect(calls).toEqual([

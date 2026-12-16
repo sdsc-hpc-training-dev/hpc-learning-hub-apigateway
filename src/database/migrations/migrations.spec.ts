@@ -1,4 +1,25 @@
+import { MaterialTopic1797446401000 } from './1797446401000-MaterialTopic';
 import type { QueryRunner } from 'typeorm';
+import { PrivateLearning1797446400000 } from './1797446400000-PrivateLearning';
+
+it('adds the protected pilot only to a complete predecessor without promoting legacy sessions', async () => {
+  const { queries, queryRunner } = queryRunnerStub();
+  const step = new PrivateLearning1797446400000();
+  await step.up(queryRunner);
+  const sql = queries.join(' ');
+  expect(sql).toContain('Unsupported private predecessor');
+  expect(sql).toContain('enabled boolean NOT NULL DEFAULT false');
+  expect(sql).toContain('ADD COLUMN policy_epoch bigint');
+  expect(sql).not.toMatch(
+    /DROP TABLE|DELETE FROM|TRUNCATE TABLE|UPDATE public.auth_sessions/i,
+  );
+  expect(sql).toContain('additional_email');
+  expect(sql).toContain('preferences jsonb');
+  expect(sql).toContain('public_path_saves');
+  expect(sql).toContain('path_operations');
+  expect(sql).toContain('notice_attempts');
+  await expect(step.down()).rejects.toThrow(/preserve/i);
+});
 import { EnablePgvector1788856392276 } from './1788856392276-EnablePgvector';
 import { CreateIngestionPersistence1788893479707 } from './1788893479707-CreateIngestionPersistence';
 import { CreateCuratedLearningPaths1789142400000 } from './1789142400000-CreateCuratedLearningPaths';
@@ -19,7 +40,7 @@ function queryRunnerStub(): QueryRunnerStub {
 
   return {
     queries,
-    queryRunner: { query } as unknown as QueryRunner,
+    queryRunner: { query, isTransactionActive: true } as unknown as QueryRunner,
   };
 }
 
@@ -242,4 +263,13 @@ describe('site feedback migration', () => {
     await migration.down(queryRunner);
     expect(queries).toEqual(['DROP TABLE "site_feedback"']);
   });
+});
+it('stages reviewed categories after the private upgrade without changing old records', async () => {
+  const { queries, queryRunner } = queryRunnerStub();
+  const migration = new MaterialTopic1797446401000();
+  await migration.up(queryRunner);
+  expect(queries.join(' ')).toMatch(/PrivateLearning1797446400000/);
+  expect(queries.join(' ')).toMatch(/CHECK.*icon_key IN/);
+  expect(queries.join(' ')).not.toMatch(/UPDATE |DELETE |DROP /);
+  await expect(migration.down()).rejects.toThrow(/preserve/i);
 });

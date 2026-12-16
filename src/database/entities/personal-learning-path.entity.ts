@@ -33,6 +33,10 @@ export class PersonalLearningPath {
   @Column('text', { nullable: true })
   description!: string | null;
 
+  @Column('varchar', { nullable: true, length: 250 })
+  goal!: string | null;
+  @Column('integer', { default: 1 })
+  revision!: number;
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;
 
