@@ -55,7 +55,6 @@ export const vocabulary = {
 } as const;
 export type Group = keyof typeof vocabulary;
 export type Choices = Partial<Record<Group, string[]>>;
-export const groups = Object.keys(vocabulary) as Group[];
 export function normalizeName(value: string): string {
   return value.normalize('NFC').replace(/ +/g, ' ').replace(/^ | $/g, '');
 }

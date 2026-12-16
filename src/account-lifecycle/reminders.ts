@@ -1,4 +1,4 @@
-export type Outcome = 'accepted' | 'rejected' | 'dispatched' | 'unknown';
+type Outcome = 'accepted' | 'rejected' | 'dispatched' | 'unknown';
 export interface Transport {
   lookup: (key: string) => Promise<Outcome | 'absent'>;
   send: (key: string, recipient: string, body: string) => Promise<Outcome>;
