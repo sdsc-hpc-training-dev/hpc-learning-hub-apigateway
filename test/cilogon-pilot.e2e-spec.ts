@@ -416,6 +416,116 @@ run('CILogon pilot with the restricted database login', () => {
     });
   });
 
+  it('isolates all preference groups, fails combined edits atomically and preserves hidden answers', async () => {
+    const a = await signIn('prefs-owner');
+    const b = await signIn('prefs-other');
+    const path = prefix + '/me/profile';
+    const get = (key: string) =>
+      api().get(path).set('Cookie', key).set(contextHeader, contexts.get(key)!);
+    const patch = (key: string) =>
+      api()
+        .patch(path)
+        .set('Cookie', key)
+        .set('Origin', origin)
+        .set(contextHeader, contexts.get(key)!);
+    const choices = {
+      topics: ['linux'],
+      experience: ['few'],
+      goals: ['scale'],
+      resources: ['cloud'],
+      formats: ['tutorials'],
+    };
+    const vocabularyVersion = 'pilot-1';
+    for (const key of [a, b])
+      await patch(key)
+        .send({ revision: 0, displayName: 'Learner' })
+        .expect(200);
+    await patch(a)
+      .send({ revision: 1, vocabularyVersion, preferences: choices })
+      .expect(200);
+    const original = {
+      displayName: 'Learner',
+      additionalEmail: null,
+      revision: 2,
+      preferences: choices,
+    };
+    const combined = {
+      displayName: 'Changed',
+      additionalEmail: 'another@example.test',
+      revision: 2,
+      vocabularyVersion,
+    };
+    for (const preferences of [
+      { topics: ['python'], resources: ['none', 'cloud'] },
+      { experience: ['new', 'few'] },
+      { formats: ['paths', 'paths'] },
+      { roles: ['maintainer'] },
+      { goals: ['unknown'] },
+    ]) {
+      await patch(a)
+        .send({ ...combined, preferences })
+        .expect(400);
+    }
+    await patch(a)
+      .send({
+        ...combined,
+        vocabularyVersion: 'not-supported',
+        preferences: choices,
+      })
+      .expect(409);
+    await patch(a)
+      .send({
+        ...combined,
+        additionalEmail: 'invalid',
+        preferences: { topics: [] },
+      })
+      .expect(400);
+    expect((await get(a).expect(200)).body).toMatchObject(original);
+    expect((await get(b).expect(200)).body).toMatchObject({
+      revision: 1,
+      preferences: { topics: [] },
+    });
+    await get(b).set(contextHeader, contexts.get(a)!).expect(409);
+    await api().get(path).expect(401);
+    process.env.ENABLE_LEARNING_PREFERENCES = 'false';
+    try {
+      const hidden = await get(a).expect(200);
+      expect(hidden.body).toMatchObject({ preferencesAvailable: false });
+      expect((hidden.body as { preferences: unknown }).preferences).toEqual({});
+      await patch(a)
+        .send({ ...combined, preferences: { topics: [] } })
+        .expect(409);
+    } finally {
+      process.env.ENABLE_LEARNING_PREFERENCES = 'true';
+    }
+    const again = await signIn('prefs-owner');
+    expect((await get(again).expect(200)).body).toMatchObject(original);
+    await patch(again)
+      .send({
+        revision: 2,
+        vocabularyVersion,
+        preferences: { experience: ['expert'], resources: ['none'] },
+      })
+      .expect(200);
+    expect((await get(again).expect(200)).body).toMatchObject({
+      revision: 3,
+      preferences: { ...choices, experience: ['expert'], resources: ['none'] },
+    });
+    const empty = {
+      topics: [],
+      experience: [],
+      goals: [],
+      resources: [],
+      formats: [],
+    };
+    await patch(again)
+      .send({ revision: 3, vocabularyVersion, preferences: empty })
+      .expect(200);
+    expect(
+      (await get(await signIn('prefs-owner')).expect(200)).body,
+    ).toMatchObject({ revision: 4, preferences: empty });
+  });
+
   it('invalidates a pending link on replacement and keeps the account-wide send limit', async () => {
     const session = await signIn('change-contact');
     const path = prefix + '/me/profile';
