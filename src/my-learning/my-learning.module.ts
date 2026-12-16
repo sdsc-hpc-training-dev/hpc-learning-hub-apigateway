@@ -1,3 +1,4 @@
+import { confirmationSink } from './confirmation-sink';
 import { Collections } from './collections';
 import { Module } from '@nestjs/common';
 import { AccountsModule } from '../auth/pilot/accounts.module';
@@ -21,7 +22,7 @@ import {
     Collections,
     MyLearningService,
     MyLearningRepository,
-    { provide: CONFIRMATION_SINK, useValue: null },
+    { provide: CONFIRMATION_SINK, useFactory: () => confirmationSink() },
   ],
 })
 export class MyLearningModule {}

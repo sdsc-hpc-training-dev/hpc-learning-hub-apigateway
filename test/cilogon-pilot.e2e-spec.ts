@@ -12,6 +12,7 @@ import { Client } from 'pg';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { CONFIRMATION_SINK } from '../src/my-learning/learner-profile.controller';
+import type { ConfirmationInbox } from '../src/my-learning/confirmation-sink';
 import { AppModule } from '../src/app.module';
 import { AccountsRepository } from '../src/auth/pilot/accounts.repository';
 import {
@@ -32,9 +33,7 @@ const callback = `${prefix}/auth/cilogon/callback`;
 const activity = 'X-Learning-Hub-Activity';
 const contextHeader = 'X-Learning-Hub-Session';
 const mismatchHeader = 'X-Learning-Hub-Session-Mismatch';
-const sink = {
-  send: jest.fn<Promise<void>, [string, string]>().mockResolvedValue(undefined),
-};
+const previousSink = process.env.PILOT_CONFIRMATION_SINK;
 const fixture = randomUUID();
 const identity = `pilot-test-${fixture}`;
 
@@ -135,9 +134,8 @@ run('CILogon pilot with the restricted database login', () => {
       "INSERT INTO public.training_materials (id, snapshot_id, title) VALUES ($1, $1, 'Pilot fixture')",
       [fixture],
     );
+    process.env.PILOT_CONFIRMATION_SINK = 'memory';
     const module = await Test.createTestingModule({ imports: [AppModule] })
-      .overrideProvider(CONFIRMATION_SINK)
-      .useValue(sink)
       .overrideProvider(CilogonClientService)
       .useValue({
         buildLoginUrl: ({ state }: { state: string }) =>
@@ -182,6 +180,8 @@ run('CILogon pilot with the restricted database login', () => {
   });
 
   afterAll(async () => {
+    if (previousSink === undefined) delete process.env.PILOT_CONFIRMATION_SINK;
+    else process.env.PILOT_CONFIRMATION_SINK = previousSink;
     await app?.close();
     await owner?.end();
     await runtime?.end();
@@ -385,10 +385,13 @@ run('CILogon pilot with the restricted database login', () => {
         .send({ addressVersion: 1 });
     await issue().expect(202);
     await issue().expect(429);
-    expect(sink.send).toHaveBeenCalledTimes(1);
-    const proof = new URLSearchParams(sink.send.mock.calls[0]![1].slice(1)).get(
-      'confirm',
-    );
+    const inbox = app.get<ConfirmationInbox>(CONFIRMATION_SINK);
+    const link = new URL(inbox.take('other@example.test')!);
+    expect(link.origin + link.pathname).toBe(origin + '/account');
+    expect(link.search).toBe('');
+    const params = new URLSearchParams(link.hash.slice(1));
+    expect(params.get('version')).toBe('1');
+    const proof = params.get('confirm');
     const confirm = (cookie: string) =>
       api()
         .post(path + '/verification/confirm')
@@ -410,6 +413,47 @@ run('CILogon pilot with the restricted database login', () => {
       displayName: null,
       email: null,
       setupComplete: false,
+    });
+  });
+
+  it('invalidates a pending link on replacement and keeps the account-wide send limit', async () => {
+    const session = await signIn('change-contact');
+    const path = prefix + '/me/profile';
+    const auth = (req: request.Test) =>
+      req
+        .set('Cookie', session)
+        .set('Origin', origin)
+        .set(contextHeader, contexts.get(session)!);
+    const inbox = app.get<ConfirmationInbox>(CONFIRMATION_SINK);
+    await auth(api().patch(path))
+      .send({
+        revision: 0,
+        displayName: 'Learner',
+        additionalEmail: 'first@example.test',
+      })
+      .expect(200);
+    const issue = (addressVersion: number) =>
+      auth(api().post(path + '/verification')).send({ addressVersion });
+    await issue(1).expect(202);
+    const first = new URL(inbox.take('first@example.test')!);
+    const proof = new URLSearchParams(first.hash.slice(1)).get('confirm');
+    await auth(api().patch(path))
+      .send({ revision: 1, additionalEmail: 'second@example.test' })
+      .expect(200);
+    await issue(1).expect(409);
+    await issue(2).expect(429);
+    expect(inbox.take('second@example.test')).toBeUndefined();
+    const confirm = (addressVersion: number) =>
+      auth(api().post(path + '/verification/confirm')).send({
+        addressVersion,
+        proof,
+      });
+    await confirm(1).expect(409);
+    await confirm(2).expect(400);
+    expect((await auth(api().get(path)).expect(200)).body).toMatchObject({
+      additionalEmail: 'second@example.test',
+      additionalVerified: false,
+      revision: 2,
     });
   });
 
