@@ -9,7 +9,7 @@ import type { DataSource } from 'typeorm';
 import { UserRole } from '../database/entities/user.entity';
 import { randomToken } from '../auth/pilot/browser-policy';
 import { LearnerProfileController } from './learner-profile.controller';
-const user = { id: 'one', role: UserRole.LEARNER };
+const user = { id: 'one', role: UserRole.LEARNER, policyEpoch: '1' };
 const row = {
   display_name: 'Kim',
   revision: 1,

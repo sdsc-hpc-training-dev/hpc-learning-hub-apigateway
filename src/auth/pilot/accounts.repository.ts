@@ -11,6 +11,7 @@ interface LoginAttempt {
 }
 
 interface ActiveSession extends UserResponseDto {
+  policyEpoch: string;
   sessionContext: string;
   browserBindingHash: string;
 }
@@ -187,7 +188,7 @@ export class AccountsRepository implements OnModuleInit {
     const rows: ActiveSession[] = await this.database.query(
       `
       SELECT u.id, u.username, u.email, u.role, s.id AS "sessionContext",
-        s.browser_binding_hash AS "browserBindingHash"
+        s.browser_binding_hash AS "browserBindingHash", s.policy_epoch AS "policyEpoch"
       FROM public.auth_sessions s JOIN public.users u ON u.id = s.user_id
       JOIN public.pilot_policy policy ON policy.enabled AND policy.epoch=s.policy_epoch
       WHERE s.institution=$2 AND s.token_hash = $1 AND s.revoked_at IS NULL AND u.role = 'LEARNER'

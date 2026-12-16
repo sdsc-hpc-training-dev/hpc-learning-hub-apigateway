@@ -13,3 +13,12 @@ export async function requireEpoch(db: EntityManager): Promise<string> {
   if (!rows[0]?.epoch) throw new UnauthorizedException();
   return rows[0].epoch;
 }
+
+// A disable/reopen can happen between the HTTP guard and the write lock.
+export async function requireAdmittedEpoch(
+  db: EntityManager,
+  expected: string | undefined,
+) {
+  const current = await requireEpoch(db);
+  if (current !== expected) throw new UnauthorizedException();
+}

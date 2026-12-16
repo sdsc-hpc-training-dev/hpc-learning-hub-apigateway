@@ -30,6 +30,18 @@ function setup() {
       .mockResolvedValueOnce([]);
   return { ask, call, active };
 }
+const writer = { id: 'a', policyEpoch: '1' };
+it('denies stale writer admission before locking profile data', async () => {
+  const { call, ask, active } = setup();
+  active();
+  await expect(
+    call.set({ ...writer, policyEpoch: '0' }, 'material', 'x', {
+      saved: true,
+      revision: 1,
+    }),
+  ).rejects.toThrow(UnauthorizedException);
+  expect(ask).toHaveBeenCalledTimes(2);
+});
 const first = { kind: 'material', view: 'discover', page: 1 };
 const path = {
   operationId: randomUUID(),
@@ -115,18 +127,20 @@ it('separates stable pages, all-term matches, saved state and public paths', asy
 });
 it('fails closed on missing policy and rejects stale writes, unavailable additions and bad targets', async () => {
   const { call, active } = setup();
-  expect(() => call.set('a', 'material', '?', { saved: true })).toThrow();
-  expect(() => call.set('a', 'publicPath', 'bad', { saved: false })).toThrow();
+  expect(() => call.set(writer, 'material', '?', { saved: true })).toThrow();
+  expect(() =>
+    call.set(writer, 'publicPath', 'bad', { saved: false }),
+  ).toThrow();
   await expect(
-    call.set('a', 'material', 'one', { saved: true, revision: 1 }),
+    call.set(writer, 'material', 'one', { saved: true, revision: 1 }),
   ).rejects.toThrow(UnauthorizedException);
   active();
   await expect(
-    call.set('a', 'material', 'one', { saved: true, revision: 0 }),
+    call.set(writer, 'material', 'one', { saved: true, revision: 0 }),
   ).rejects.toThrow(ConflictException);
   active();
   await expect(
-    call.set('a', 'material', 'one', { saved: true, revision: 1 }),
+    call.set(writer, 'material', 'one', { saved: true, revision: 1 }),
   ).rejects.toThrow(NotFoundException);
 });
 it.each(['publicPath', 'material'])(
@@ -134,7 +148,7 @@ it.each(['publicPath', 'material'])(
   async (kind) => {
     const { call, active } = setup();
     const set = (saved: boolean) =>
-      call.set('a', kind, randomUUID(), { saved, revision: 1 });
+      call.set(writer, kind, randomUUID(), { saved, revision: 1 });
     active().mockResolvedValueOnce([{}]);
     expect(await set(true)).toMatchObject({ revision: 1 });
     active().mockResolvedValueOnce([]);
@@ -160,45 +174,47 @@ it.each([
 ])('rejects invalid paths %j', async (patch) => {
   const { call, active } = setup();
   active();
-  await expect(call.savePath('a', { ...path, ...patch })).rejects.toThrow(
+  await expect(call.savePath(writer, { ...path, ...patch })).rejects.toThrow(
     BadRequestException,
   );
 });
 it('forbids stale edits, invalid operations, stale deletes and invisible paths', async () => {
   const { call, active } = setup();
-  await expect(call.savePath('a', {})).rejects.toThrow(BadRequestException);
+  await expect(call.savePath(writer, {})).rejects.toThrow(BadRequestException);
   active().mockResolvedValueOnce([{ digest: 'other' }]);
-  await expect(call.savePath('a', path)).rejects.toThrow(ConflictException);
+  await expect(call.savePath(writer, path)).rejects.toThrow(ConflictException);
   active();
-  await expect(call.savePath('a', path, 'p')).rejects.toThrow(
+  await expect(call.savePath(writer, path, 'p')).rejects.toThrow(
     NotFoundException,
   );
   active()
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([{ revision: 2 }]);
   await expect(
-    call.savePath('a', { ...path, revision: 1 }, 'p'),
+    call.savePath(writer, { ...path, revision: 1 }, 'p'),
   ).rejects.toThrow(ConflictException);
   active();
-  await expect(call.deletePath('a', 'p', { revision: 1 })).rejects.toThrow(
+  await expect(call.deletePath(writer, 'p', { revision: 1 })).rejects.toThrow(
     NotFoundException,
   );
   active().mockResolvedValueOnce([{ revision: 2 }]);
-  await expect(call.deletePath('a', 'p', { revision: 1 })).rejects.toThrow(
+  await expect(call.deletePath(writer, 'p', { revision: 1 })).rejects.toThrow(
     ConflictException,
   );
   active().mockResolvedValueOnce([{ revision: 1 }]);
   await expect(
-    call.deletePath('a', 'p', { revision: 1 }),
+    call.deletePath(writer, 'p', { revision: 1 }),
   ).resolves.toBeUndefined();
 });
 it('requires active new steps and preserves prior steps without restoring stars', async () => {
   const { call, active, ask } = setup();
   active();
-  await expect(call.savePath('a', path)).rejects.toThrow(BadRequestException);
+  await expect(call.savePath(writer, path)).rejects.toThrow(
+    BadRequestException,
+  );
   active().mockResolvedValueOnce([]).mockResolvedValueOnce([{}]);
   await expect(
-    call.savePath('a', {
+    call.savePath(writer, {
       ...path,
       items: [{ ...path.items[0], source: 'bookmarks' }],
     }),
@@ -209,7 +225,7 @@ it('requires active new steps and preserves prior steps without restoring stars'
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([])
     .mockResolvedValueOnce([{ id: 'p' }]);
-  await expect(call.savePath('a', path)).resolves.toBe('p');
+  await expect(call.savePath(writer, path)).resolves.toBe('p');
   ask.mockClear();
   active()
     .mockResolvedValueOnce([])
@@ -217,7 +233,7 @@ it('requires active new steps and preserves prior steps without restoring stars'
     .mockResolvedValueOnce([{ material_id: 'm' }]);
   await expect(
     call.savePath(
-      'a',
+      writer,
       { revision: 1, collectionRevision: 1, operationId: randomUUID() },
       'p',
     ),

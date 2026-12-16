@@ -8,7 +8,7 @@ import type { EntityManager } from 'typeorm';
 import { DataSource } from 'typeorm';
 import { isUUID } from 'class-validator';
 import { createHash } from 'node:crypto';
-import { requireEpoch } from '../auth/pilot/institution-policy';
+import { requireAdmittedEpoch } from '../auth/pilot/institution-policy';
 import { bodyFields } from './learner-profile.controller';
 
 type Kind = 'material' | 'publicPath';
@@ -34,8 +34,10 @@ function requireRevision(value: unknown) {
     throw new BadRequestException();
   return value;
 }
-async function lock(db: EntityManager, owner: string) {
-  await requireEpoch(db);
+type Writer = { id: string; policyEpoch?: string };
+async function lock(db: EntityManager, writer: Writer) {
+  const owner = writer.id;
+  await requireAdmittedEpoch(db, writer.policyEpoch);
   const [profile]: Owner[] = await db.query(
     'SELECT collection_revision FROM public.learner_profiles WHERE user_id=$1 FOR UPDATE',
     [owner],
@@ -282,7 +284,8 @@ export class Collections {
       };
     });
   }
-  set(owner: string, kindValue: string, id: string, raw: unknown) {
+  set(writer: Writer, kindValue: string, id: string, raw: unknown) {
+    const owner = writer.id;
     const kind = kindOf(kindValue);
     const { saved, revision } = bodyFields(raw, ['saved', 'revision']);
     if (
@@ -292,7 +295,7 @@ export class Collections {
       throw new BadRequestException();
     requireRevision(revision);
     return this.source.transaction(async (db) => {
-      const current = await lock(db, owner);
+      const current = await lock(db, writer);
       const [table, key] =
         kind === 'material'
           ? ['bookmarks', 'material_id']
@@ -331,7 +334,8 @@ export class Collections {
       };
     });
   }
-  async savePath(owner: string, raw: unknown, id?: string) {
+  async savePath(writer: Writer, raw: unknown, id?: string) {
+    const owner = writer.id;
     const input = bodyFields(raw, [
       'operationId',
       'collectionRevision',
@@ -348,7 +352,7 @@ export class Collections {
       .update(JSON.stringify([id, input]))
       .digest('hex');
     return this.source.transaction(async (db) => {
-      const current = await lock(db, owner);
+      const current = await lock(db, writer);
       const [op]: { digest: string; path_id: string }[] = await db.query(
         'SELECT path_id,digest FROM path_operations WHERE user_id=$1 AND operation_id=$2',
         [owner, operation],
@@ -410,10 +414,11 @@ export class Collections {
       return pathId;
     });
   }
-  async deletePath(owner: string, id: string, raw: unknown) {
+  async deletePath(writer: Writer, id: string, raw: unknown) {
+    const owner = writer.id;
     const input = bodyFields(raw, ['revision']);
     await this.source.transaction(async (db) => {
-      await lock(db, owner);
+      await lock(db, writer);
       const [old]: { revision: number }[] = await db.query(
         'SELECT revision FROM personal_learning_paths WHERE owner_user_id=$1 AND id=$2 FOR UPDATE',
         [owner, id],

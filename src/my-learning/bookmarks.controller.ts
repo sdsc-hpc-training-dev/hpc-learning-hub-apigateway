@@ -49,7 +49,7 @@ export class BookmarksController {
     @Param('id') id: string,
     @Body() input: unknown,
   ) {
-    return this.collections.set(user.id, kind, id, input);
+    return this.collections.set(user, kind, id, input);
   }
   @Post('bookmarks')
   create(
@@ -63,7 +63,7 @@ export class BookmarksController {
     )
       throw new BadRequestException();
     if (input.revision === undefined) throw new ConflictException();
-    return this.collections.set(user.id, 'material', input.materialId, {
+    return this.collections.set(user, 'material', input.materialId, {
       revision: input.revision,
       saved: true,
     });
@@ -76,7 +76,7 @@ export class BookmarksController {
     @Body() input: Record<string, unknown>,
   ) {
     if (input?.revision === undefined) throw new ConflictException();
-    await this.collections.set(user.id, 'material', id, {
+    await this.collections.set(user, 'material', id, {
       revision: input.revision,
       saved: false,
     });

@@ -50,7 +50,7 @@ export class PilotSessionGuard implements CanActivate {
       if (mode === 'logout') return true;
       throw new UnauthorizedException();
     }
-    const { browserBindingHash, ...user } = session;
+    const { browserBindingHash, policyEpoch, ...user } = session;
     if (
       mode !== 'passive' &&
       request.get('X-Learning-Hub-Session') !== user.sessionContext
@@ -65,7 +65,7 @@ export class PilotSessionGuard implements CanActivate {
     ) {
       throw new ForbiddenException({ reason: 'setup_required' });
     }
-    request.currentUser = { id: user.id, role: user.role };
+    request.currentUser = { id: user.id, role: user.role, policyEpoch };
     request.pilotSession = { tokenHash, browserBindingHash, user };
     return true;
   }

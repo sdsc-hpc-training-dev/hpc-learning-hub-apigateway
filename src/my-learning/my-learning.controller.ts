@@ -43,7 +43,7 @@ export class MyLearningController {
   ): Promise<PersonalLearningPathResponseDto> {
     return this.myLearningService.findOne(
       user.id,
-      await this.collections.savePath(user.id, input),
+      await this.collections.savePath(user, input),
     );
   }
 
@@ -63,7 +63,7 @@ export class MyLearningController {
   ): Promise<PersonalLearningPathResponseDto> {
     return this.myLearningService.findOne(
       user.id,
-      await this.collections.savePath(user.id, input, pathId),
+      await this.collections.savePath(user, input, pathId),
     );
   }
 
@@ -74,6 +74,6 @@ export class MyLearningController {
     @Param('pathId', new ParseUUIDPipe()) pathId: string,
     @Body() input: unknown,
   ): Promise<void> {
-    return this.collections.deletePath(user.id, pathId, input);
+    return this.collections.deletePath(user, pathId, input);
   }
 }

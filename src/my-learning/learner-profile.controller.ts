@@ -30,7 +30,7 @@ import {
   tokenHash,
   isOpaqueToken,
 } from '../auth/pilot/browser-policy';
-import { requireEpoch } from '../auth/pilot/institution-policy';
+import { requireAdmittedEpoch } from '../auth/pilot/institution-policy';
 import { deadline } from '../account-lifecycle/lifecycle';
 import { preferredName, applyPreferences, retryAfter } from './profile-policy';
 import {
@@ -137,7 +137,7 @@ export class LearnerProfileController {
     )
       throw new BadRequestException();
     return this.database.transaction(async (db) => {
-      await requireEpoch(db);
+      await requireAdmittedEpoch(db, user.policyEpoch);
       const previous = await read(db, user.id, true);
       if (previous.revision !== body.revision) throw new ConflictException();
       const name = preferredName(
@@ -194,7 +194,7 @@ export class LearnerProfileController {
     if (!this.sink) throw new ServiceUnavailableException();
     const token = randomToken();
     const address = await this.database.transaction(async (db) => {
-      await requireEpoch(db);
+      await requireAdmittedEpoch(db, user.policyEpoch);
       const row = await read(db, user.id, true);
       if (
         !row.additional_email ||
@@ -243,7 +243,7 @@ export class LearnerProfileController {
     if (typeof proof !== 'string' || !isOpaqueToken(proof))
       throw new BadRequestException();
     await this.database.transaction(async (db) => {
-      await requireEpoch(db);
+      await requireAdmittedEpoch(db, user.policyEpoch);
       const row = await read(db, user.id, true);
       if (row.address_version !== addressVersion) throw new ConflictException();
       const confirmed: unknown[] = await db.query(

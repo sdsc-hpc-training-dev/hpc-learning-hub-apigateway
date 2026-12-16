@@ -43,7 +43,7 @@ function setup() {
   const controller = new BookmarksController(service, {
     set,
   } as unknown as Collections);
-  const user = { id: 'owner-id', role: UserRole.LEARNER };
+  const user = { id: 'owner-id', role: UserRole.LEARNER, policyEpoch: '1' };
   const response = {
     id: bookmark.id,
     materialId: bookmark.materialId,
@@ -107,7 +107,7 @@ it('saves using the current user and requires a revision', async () => {
   await expect(
     controller.create(user, { materialId: 'material-a', revision: 0 }),
   ).resolves.toEqual({ id: 'material-a', saved: true, revision: 1 });
-  expect(set).toHaveBeenCalledWith(user.id, 'material', 'material-a', {
+  expect(set).toHaveBeenCalledWith(user, 'material', 'material-a', {
     saved: true,
     revision: 0,
   });
@@ -127,7 +127,7 @@ it('deletes by session owner and material ID and returns no body', async () => {
   await expect(
     controller.delete(user, 'material-a', { revision: 1 }),
   ).resolves.toBeUndefined();
-  expect(set).toHaveBeenCalledWith(user.id, 'material', 'material-a', {
+  expect(set).toHaveBeenCalledWith(user, 'material', 'material-a', {
     saved: false,
     revision: 1,
   });

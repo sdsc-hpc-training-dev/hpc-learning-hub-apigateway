@@ -35,7 +35,7 @@ function setup() {
     service,
     writes as unknown as Collections,
   );
-  const user = { id: 'owner-id', role: UserRole.LEARNER };
+  const user = { id: 'owner-id', role: UserRole.LEARNER, policyEpoch: '1' };
   return { path, repository, service, controller, user, writes };
 }
 
@@ -43,7 +43,7 @@ it('creates using the session owner and returns the complete path', async () => 
   const { controller, writes, path, user } = setup();
   const input = { title: 'Plan' };
   await expect(controller.create(user, input)).resolves.toEqual(path);
-  expect(writes.savePath).toHaveBeenCalledWith(user.id, input);
+  expect(writes.savePath).toHaveBeenCalledWith(user, input);
 });
 
 it('reads details scoped to the session owner', async () => {
@@ -56,7 +56,7 @@ it('passes partial updates, including clearing fields, with the session owner', 
   const { controller, writes, path, user } = setup();
   const input = { description: null, items: [] };
   await expect(controller.update(user, path.id, input)).resolves.toEqual(path);
-  expect(writes.savePath).toHaveBeenCalledWith(user.id, input, path.id);
+  expect(writes.savePath).toHaveBeenCalledWith(user, input, path.id);
 });
 
 it('deletes only the current owner’s path and returns no body', async () => {
@@ -64,7 +64,7 @@ it('deletes only the current owner’s path and returns no body', async () => {
   await expect(
     controller.delete(user, path.id, { revision: 1 }),
   ).resolves.toBeUndefined();
-  expect(writes.deletePath).toHaveBeenCalledWith(user.id, path.id, {
+  expect(writes.deletePath).toHaveBeenCalledWith(user, path.id, {
     revision: 1,
   });
 });

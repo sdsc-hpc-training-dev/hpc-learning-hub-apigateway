@@ -252,6 +252,54 @@ run('CILogon pilot with the restricted database login', () => {
     await signIn('withdrawn');
   });
 
+  it('rejects a policy rotation after the guard read but before the private write', async () => {
+    const session = await signIn('epoch-before-commit');
+    const path = prefix + '/me/profile';
+    const before = await api()
+      .get(path)
+      .set('Cookie', session)
+      .set(contextHeader, contexts.get(session)!)
+      .expect(200);
+    const initial = before.body as {
+      revision: number;
+      displayName: string | null;
+    };
+    const repo = app.get(AccountsRepository);
+    const original = repo.findSession.bind(repo);
+    const hook = jest
+      .spyOn(repo, 'findSession')
+      .mockImplementationOnce(async (hash) => {
+        const admitted = await original(hash);
+        await owner.query('UPDATE public.pilot_policy SET enabled=false');
+        await owner.query('UPDATE public.pilot_policy SET enabled=true');
+        return admitted;
+      });
+    try {
+      await api()
+        .patch(path)
+        .set('Origin', origin)
+        .set('Cookie', session)
+        .set(contextHeader, contexts.get(session)!)
+        .send({
+          revision: initial.revision,
+          displayName: 'Must Not Commit',
+        })
+        .expect(401);
+    } finally {
+      hook.mockRestore();
+      await owner.query(
+        'UPDATE public.pilot_policy SET enabled=true WHERE NOT enabled',
+      );
+    }
+    const fresh = await signIn('epoch-before-commit');
+    const after = await api()
+      .get(path)
+      .set('Cookie', fresh)
+      .set(contextHeader, contexts.get(fresh)!)
+      .expect(200);
+    expect(after.body).toMatchObject({ displayName: initial.displayName });
+  });
+
   it('stores only the current learner profile and keeps CILogon email read-only', async () => {
     const a = await signIn('profile-a');
     const b = await signIn('profile-b');
