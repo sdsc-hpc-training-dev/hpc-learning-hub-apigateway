@@ -270,11 +270,7 @@ async function dispatch({
   return stats;
 }
 
-export async function closeHistory(
-  db: PoolClient,
-  generation: string,
-  closed: Date,
-) {
+async function closeHistory(db: PoolClient, generation: string, closed: Date) {
   await db.query(
     `UPDATE notice_attempts SET closed_at=$2,destination_key=gen_random_uuid()::text,transport_key=gen_random_uuid()
  WHERE generation=$1 AND closed_at IS NULL`,
