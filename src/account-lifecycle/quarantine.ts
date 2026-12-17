@@ -5,6 +5,7 @@ import { canRestore } from './recovery';
 type Evidence = { revision: string; digest: string };
 type Backup = {
   original: Date;
+  affected: string[];
   revision: string;
   blocked: boolean;
   excluded: string[];
@@ -33,7 +34,7 @@ export async function inspectRestore(
   now: Date,
 ): Promise<Evidence> {
   const { rows } = await independent.query<Backup>(
-    `SELECT original,revision,NOT inventory_complete OR unresolved OR dispatch OR disposal OR available
+    `SELECT original,affected,revision,NOT inventory_complete OR unresolved OR dispatch OR disposal OR available
        OR EXISTS (SELECT FROM public.exclusions WHERE NOT confirmed) AS blocked,
        ARRAY(SELECT generation::text FROM public.exclusions ORDER BY generation) AS excluded
        FROM public.backups CROSS JOIN public.gates WHERE id=$1 AND singleton AND current_database()='pilot_control_test'`,
@@ -53,6 +54,13 @@ export async function inspectRestore(
   );
   if (!state.rows[0]?.quarantined) throw new Error('Restore not fenced');
   const current = await owners(db);
+  const affected = new Set(point.affected);
+  if (
+    affected.size !== point.affected.length ||
+    current.length !== affected.size ||
+    current.some((row) => !affected.has(row.cycle_generation))
+  )
+    throw new Error('Restore inventory mismatch');
   if (
     !canRestore(
       now.getTime(),
@@ -85,7 +93,15 @@ export async function inspectRestore(
   return { digest, revision: point.revision };
 }
 
-export async function reviewComplete(db: PoolClient, evidence: Evidence) {
+// Approval records are not reusable permission: verify the restore again at decision time.
+export async function reviewComplete(
+  restore: PoolClient,
+  db: PoolClient,
+  backup: string,
+  latest: Owner[],
+  now: Date,
+) {
+  const evidence = await inspectRestore(restore, db, backup, latest, now);
   const { rows } = await db.query<{ accepted: boolean }>(
     `SELECT count(DISTINCT operator)=2 AS accepted FROM public.reviews JOIN public.gates USING(revision)
        WHERE revision=$1 AND digest=$2 AND operator IN ('pilot_fernando','pilot_sdsc_ops')

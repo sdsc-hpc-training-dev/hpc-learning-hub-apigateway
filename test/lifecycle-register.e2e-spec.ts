@@ -75,7 +75,7 @@ run('independent register and isolated restore', () => {
       ]);
     }
   });
-  it('prevents stale restores, stale sign-off, lost reservations and expired copies', async () => {
+  it('limits discretionary holds to operations and Fernando', async () => {
     const external = register(worker, 'disposal');
     const change =
       'INSERT INTO holds(generation,active,reason) VALUES($1,$2,$3)';
@@ -83,10 +83,45 @@ run('independent register and isolated restore', () => {
     await expect(
       notice.query(change, [generation, true, 'review']),
     ).rejects.toMatchObject({ code: '42501' });
+    await expect(
+      worker.query(change, [generation, false, 'resolved']),
+    ).rejects.toMatchObject({ code: '42501' });
     await ops.query(change, [generation, true, 'review']);
     expect((await external.controls(generation)).hold).toBe(true);
     await fernando.query(change, [generation, false, 'resolved']);
     expect((await external.controls(generation)).hold).toBe(false);
+  });
+  it('prevents stale restores, stale sign-off, lost reservations and expired copies', async () => {
+    const external = register(worker, 'disposal');
+    await seedInventory();
+    await checkReviews();
+    await ops.query('UPDATE gates SET disposal=true,available=true');
+    expect(
+      (await external.controls(generation)).originals?.sort((a, b) => a - b),
+    ).toEqual([+time(0), +time(0), +time(9)]);
+    expect(await external.reserve(generation, +time(68))).toBe(false);
+    expect(await external.reserve(generation, +time(69))).toBe(true);
+    await ops.query('UPDATE gates SET disposal=false,available=false');
+    const inspect = (at: Date) =>
+      inspectRestore(
+        db,
+        control,
+        copy,
+        [{ cycle_generation: generation, revision: 1, collection_revision: 0 }],
+        at,
+      );
+    await expect(inspect(time(12))).rejects.toThrow('inventory');
+    expect(await purgeExclusions(control, time(69))).toBe(0);
+    await external.confirm(generation);
+    await expect(inspect(time(12))).rejects.toThrow('excluded');
+    await ops.query('UPDATE gates SET unresolved=true');
+    expect(await purgeExclusions(control, time(69))).toBe(0);
+    await ops.query('UPDATE gates SET unresolved=false');
+    expect(await purgeExclusions(control, new Date(+time(69) - 1000))).toBe(0);
+    expect(await purgeExclusions(control, time(69))).toBe(1);
+    await expect(inspect(time(69))).rejects.toThrow('Expired');
+  });
+  async function seedInventory() {
     await ops.query(
       'INSERT INTO backups(id,original,affected) VALUES($1,$2,ARRAY[$3::uuid])',
       [backup, time(0), generation],
@@ -99,6 +134,8 @@ run('independent register and isolated restore', () => {
       'INSERT INTO backups(id,original,affected) VALUES($1,$2,ARRAY[$3::uuid])',
       [randomUUID(), time(9), generation],
     );
+  }
+  async function checkReviews() {
     const latest = [
       { cycle_generation: generation, revision: 0, collection_revision: 0 },
     ];
@@ -112,32 +149,42 @@ run('independent register and isolated restore', () => {
     await expect(
       inspectRestore(db, control, copy, [], time(11)),
     ).rejects.toThrow('Newer');
+    const approved = (at: Date) =>
+      reviewComplete(db, control, copy, latest, at);
+    const unrelated = randomUUID();
+    await ops.query(
+      'INSERT INTO backups(id,original,affected) VALUES($1,$2,ARRAY[]::uuid[])',
+      [unrelated, time(9)],
+    );
+    await expect(
+      inspectRestore(db, control, unrelated, latest, time(11)),
+    ).rejects.toThrow('inventory mismatch');
     const evidence = await inspect(time(11));
     const sign = 'INSERT INTO reviews(revision,digest) VALUES($1,$2)';
     const values = [evidence.revision, evidence.digest];
     await expect(fernando.query(sign, values)).rejects.toThrow('incomplete');
     await ops.query(sign, values);
-    expect(await reviewComplete(control, evidence)).toBe(false);
+    expect(await approved(time(11))).toBe(false);
     await fernando.query(sign, values);
-    expect(await reviewComplete(control, evidence)).toBe(true);
-    await expect(inspect(time(30))).rejects.toThrow('Expired');
+    expect(await approved(time(11))).toBe(true);
+    await expect(approved(time(30))).rejects.toThrow('Expired');
+    await db.query(
+      'UPDATE learner_profiles SET revision=revision+1 WHERE user_id=$1',
+      [owner],
+    );
+    await expect(approved(time(11))).rejects.toThrow('Newer');
+    latest[0]!.revision++;
+    expect(await approved(time(11))).toBe(false);
+    await expect(
+      inspectRestore(
+        db,
+        control,
+        copy,
+        [{ ...latest[0]!, revision: 2 }],
+        time(11),
+      ),
+    ).rejects.toThrow('Newer');
     await ops.query('UPDATE gates SET disposal=true,available=true');
-    expect(await reviewComplete(control, evidence)).toBe(false);
-    expect(
-      (await external.controls(generation)).originals?.sort((a, b) => a - b),
-    ).toEqual([+time(0), +time(0), +time(9)]);
-    expect(await external.reserve(generation, +time(68))).toBe(false);
-    expect(await external.reserve(generation, +time(69))).toBe(true);
-    await ops.query('UPDATE gates SET disposal=false,available=false');
-    await expect(inspect(time(12))).rejects.toThrow('inventory');
-    expect(await purgeExclusions(control, time(69))).toBe(0);
-    await external.confirm(generation);
-    await expect(inspect(time(12))).rejects.toThrow('excluded');
-    await ops.query('UPDATE gates SET unresolved=true');
-    expect(await purgeExclusions(control, time(69))).toBe(0);
-    await ops.query('UPDATE gates SET unresolved=false');
-    expect(await purgeExclusions(control, new Date(+time(69) - 1000))).toBe(0);
-    expect(await purgeExclusions(control, time(69))).toBe(1);
-    await expect(inspect(time(69))).rejects.toThrow('Expired');
-  });
+    await expect(approved(time(11))).rejects.toThrow('inventory');
+  }
 });
