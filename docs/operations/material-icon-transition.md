@@ -1,0 +1,10 @@
+# Material icon transition (007)
+
+**Plan only.** The [pilot migration](../../src/database/migrations/1797446401000-MaterialTopic.ts) requires the private predecessor and stages a nullable key. It is not the public upgrade. Never run the private ledger on the public service, never mark an unexecuted migration applied, and never run the daily writer with a different schema profile from its disposable source.
+
+1. Inventory the exact ledger, snapshot, active and retired IDs, counts, protected references, grants and readers. Verify backup and rollback in isolation. Unsupported history or an unknown writer stops the transition.
+2. With accounts disabled, rehearse the [public transition](https://github.com/sdsc-hpc-training-dev/intvid-backend/blob/f258044/ingestion/ICON-ALL.md). Compare every rendered ID at both widths, including the neutral category. Fernando reviews the initial backfill and exceptions. Secure the verifier independently. A test run or a self-reported digest never counts as approval.
+3. Before a separately authorized transition, coordinate a write pause, compatible readers, the disposable schema, signer and writer. Use only the [explicit public backfill](https://github.com/sdsc-hpc-training-dev/intvid-backend/blob/f258044/ingestion/icon_backfill.py) on its exact supported history. The lock and snapshot checks precede DDL. Active keys must match the reviewed inventory; retired-only rows get `general`. Check all rows before NOT NULL and ledger commit.
+4. Recheck authorized snapshot, keys, references, feedback and reports independently. Invalid/null keys, a changed snapshot, bad signatures, synthetic vectors, or partial evidence block release. Roll back a failed transaction. If commit is uncertain, inspect the ledger and active data before any retry. Keep writes paused and roll back only to a compatible reader; never drop assignments or restore unrelated data to undo a UI change.
+
+No production runner, signing credential, operational approval or scheduling change is supplied. The prior daily profile remains in force until coordinated review.

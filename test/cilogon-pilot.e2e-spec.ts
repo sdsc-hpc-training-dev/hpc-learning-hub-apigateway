@@ -506,6 +506,55 @@ run('CILogon pilot with the restricted database login', () => {
     }
   }
 
+  it('keeps same-contact identities distinct and rolls back failed creation or renewal', async () => {
+    const a = 'same-contact-a',
+      b = 'same-contact-b';
+    const inventory = async () =>
+      (
+        (await owner.query(
+          `SELECT (SELECT count(*) FROM users) AS users,
+        (SELECT count(*) FROM auth_identities) AS identities,
+        (SELECT count(*) FROM auth_sessions) AS sessions,
+        (SELECT count(*) FROM learner_profiles) AS profiles,
+        (SELECT array_agg(cycle_generation ORDER BY user_id) FROM learner_profiles) AS generations`,
+        )) as { rows: unknown[] }
+      ).rows;
+    const failed = async (subject: string, event: string) => {
+      const before = await inventory();
+      const attempt = await start(subject);
+      await failWrite(event, 'learner_profiles', async () =>
+        api()
+          .get(attempt.url)
+          .set('Cookie', attempt.binding)
+          .expect(303)
+          .expect('Location', '/account?status=unavailable'),
+      );
+      expect(await inventory()).toEqual(before);
+    };
+    testContacts.set(a, 'same@example.test');
+    testContacts.set(b, 'same@example.test');
+    try {
+      await signIn(a);
+      await failed(b, 'INSERT');
+      await signIn(b);
+      await failed(a, 'UPDATE');
+      await signIn(a);
+      const linked = await owner.query(
+        `SELECT count(DISTINCT p.user_id)::int AS owners, count(DISTINCT i.subject)::int AS subjects,
+                count(DISTINCT p.email)::int AS emails
+         FROM learner_profiles p JOIN auth_identities i ON p.user_id=i.user_id
+         WHERE i.subject=ANY($1::text[])`,
+        [[identity + '/' + a, identity + '/' + b]],
+      );
+      expect(linked).toMatchObject({
+        rows: [{ owners: 2, subjects: 2, emails: 1 }],
+      });
+    } finally {
+      testContacts.delete(a);
+      testContacts.delete(b);
+    }
+  });
+
   it('resumes across new sessions after every setup boundary and updates only the verified contact', async () => {
     const subject = 'returning-owner';
     const path = prefix + '/me/profile';
@@ -640,6 +689,13 @@ run('CILogon pilot with the restricted database login', () => {
     await patch(a)
       .send({ revision: 1, vocabularyVersion, preferences: choices })
       .expect(200);
+    await api().get(path).expect(401);
+    const publicRows = await api()
+      .get(prefix + '/materials')
+      .expect(200);
+    expect(publicRows.text).not.toMatch(
+      /"preferences"|"previousChoices"|"additionalEmail"|"displayName"/,
+    );
     const original = {
       displayName: 'Learner',
       additionalEmail: null,
