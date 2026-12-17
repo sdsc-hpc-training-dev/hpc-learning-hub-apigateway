@@ -1,3 +1,4 @@
+import type { Collections } from './collections';
 import {
   BadRequestException,
   NotFoundException,
@@ -26,16 +27,23 @@ function setup() {
   const service = new MyLearningService(
     repository as unknown as MyLearningRepository,
   );
-  const controller = new MyLearningController(service);
-  const user = { id: 'owner-id', role: UserRole.LEARNER };
-  return { path, repository, service, controller, user };
+  const writes = {
+    savePath: jest.fn().mockResolvedValue(path.id),
+    deletePath: jest.fn().mockResolvedValue(undefined),
+  };
+  const controller = new MyLearningController(
+    service,
+    writes as unknown as Collections,
+  );
+  const user = { id: 'owner-id', role: UserRole.LEARNER, policyEpoch: '1' };
+  return { path, repository, service, controller, user, writes };
 }
 
 it('creates using the session owner and returns the complete path', async () => {
-  const { controller, repository, path, user } = setup();
+  const { controller, writes, path, user } = setup();
   const input = { title: 'Plan' };
   await expect(controller.create(user, input)).resolves.toEqual(path);
-  expect(repository.create).toHaveBeenCalledWith(user.id, input);
+  expect(writes.savePath).toHaveBeenCalledWith(user, input);
 });
 
 it('reads details scoped to the session owner', async () => {
@@ -45,16 +53,20 @@ it('reads details scoped to the session owner', async () => {
 });
 
 it('passes partial updates, including clearing fields, with the session owner', async () => {
-  const { controller, repository, path, user } = setup();
+  const { controller, writes, path, user } = setup();
   const input = { description: null, items: [] };
   await expect(controller.update(user, path.id, input)).resolves.toEqual(path);
-  expect(repository.update).toHaveBeenCalledWith(user.id, path.id, input);
+  expect(writes.savePath).toHaveBeenCalledWith(user, input, path.id);
 });
 
 it('deletes only the current owner’s path and returns no body', async () => {
-  const { controller, repository, path, user } = setup();
-  await expect(controller.delete(user, path.id)).resolves.toBeUndefined();
-  expect(repository.delete).toHaveBeenCalledWith(user.id, path.id);
+  const { controller, writes, path, user } = setup();
+  await expect(
+    controller.delete(user, path.id, { revision: 1 }),
+  ).resolves.toBeUndefined();
+  expect(writes.deletePath).toHaveBeenCalledWith(user, path.id, {
+    revision: 1,
+  });
 });
 
 it('rejects empty updates before performing a mutation', async () => {

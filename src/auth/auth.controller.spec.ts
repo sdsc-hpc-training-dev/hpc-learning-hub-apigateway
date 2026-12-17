@@ -26,30 +26,38 @@ describe('AuthController', () => {
     expect(loginUser).toHaveBeenCalledWith(input);
   });
 
-  it('sets a cookie with the exact expiration supplied by the service', async () => {
-    const expiresAt = new Date('2026-10-07T12:00:00Z');
-    verifyLogin.mockResolvedValue({ token: 'raw-token', expiresAt });
-    const input = { challengeId: 'challenge-id', code: '123456' };
-    const get = jest.fn().mockReturnValue('test-browser');
-    const cookie = jest.fn();
-    await controller.verifyLogin(
-      input,
-      { ip: '127.0.0.1', get } as unknown as Request,
-      { cookie } as unknown as Response,
-    );
-    expect(verifyLogin).toHaveBeenCalledWith(
-      input,
-      '127.0.0.1',
-      'test-browser',
-    );
-    expect(cookie).toHaveBeenCalledWith('session', 'raw-token', {
-      httpOnly: true,
-      secure: false,
-      sameSite: 'lax',
-      path: '/',
-      expires: expiresAt,
-    });
-  });
+  afterEach(() => jest.restoreAllMocks());
+  it.each([
+    { mode: 'test', name: 'session', secure: false },
+    { mode: 'production', name: '__Host-session', secure: true },
+  ])(
+    'sets the $mode cookie with the exact expiration supplied by the service',
+    async ({ mode, name, secure }) => {
+      jest.replaceProperty(process, 'env', { ...process.env, NODE_ENV: mode });
+      const expiresAt = new Date('2026-10-07T12:00:00Z');
+      verifyLogin.mockResolvedValue({ token: 'raw-token', expiresAt });
+      const input = { challengeId: 'challenge-id', code: '123456' };
+      const get = jest.fn().mockReturnValue('test-browser');
+      const cookie = jest.fn();
+      await controller.verifyLogin(
+        input,
+        { ip: '127.0.0.1', get } as unknown as Request,
+        { cookie } as unknown as Response,
+      );
+      expect(verifyLogin).toHaveBeenCalledWith(
+        input,
+        '127.0.0.1',
+        'test-browser',
+      );
+      expect(cookie).toHaveBeenCalledWith(name, 'raw-token', {
+        httpOnly: true,
+        secure,
+        sameSite: 'lax',
+        path: '/',
+        expires: expiresAt,
+      });
+    },
+  );
 });
 
 it('leaves the cookie unset when verification fails', async () => {

@@ -7,41 +7,78 @@ import {
   HttpStatus,
   Param,
   Post,
+  Put,
+  ConflictException,
+  BadRequestException,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { CurrentUserIdentity } from '../auth/decorators/current-user.decorator';
-import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
-import { AddBookmarkDto } from './dto/add-bookmark.dto';
+import { PilotSessionGuard } from '../auth/pilot/pilot-session.guard';
+import { LearnerActivityInterceptor } from '../auth/pilot/learner-activity.interceptor';
+import { Collections } from './collections';
 import { BookmarkResponseDto } from './dto/bookmark-response.dto';
 import { MyLearningService } from './my-learning.service';
 
-@Controller('me/bookmarks')
-@UseGuards(SessionAuthGuard)
+@Controller('me')
+@UseGuards(PilotSessionGuard)
+@UseInterceptors(LearnerActivityInterceptor)
 export class BookmarksController {
-  constructor(private readonly myLearningService: MyLearningService) {}
+  constructor(
+    private readonly myLearningService: MyLearningService,
+    private readonly collections: Collections,
+  ) {}
 
-  @Get()
+  @Get('bookmarks')
   findAll(
     @CurrentUser() user: CurrentUserIdentity,
   ): Promise<BookmarkResponseDto[]> {
     return this.myLearningService.findBookmarks(user.id);
   }
 
-  @Post()
+  @Post('collections/query')
+  @HttpCode(200)
+  query(@CurrentUser() user: CurrentUserIdentity, @Body() input: unknown) {
+    return this.collections.query(user.id, input);
+  }
+  @Put('collections/:kind/:id')
+  set(
+    @CurrentUser() user: CurrentUserIdentity,
+    @Param('kind') kind: string,
+    @Param('id') id: string,
+    @Body() input: unknown,
+  ) {
+    return this.collections.set(user, kind, id, input);
+  }
+  @Post('bookmarks')
   create(
     @CurrentUser() user: CurrentUserIdentity,
-    @Body() input: AddBookmarkDto,
-  ): Promise<BookmarkResponseDto> {
-    return this.myLearningService.addBookmark(user.id, input);
+    @Body() input: Record<string, unknown>,
+  ) {
+    if (
+      !input ||
+      typeof input.materialId !== 'string' ||
+      Object.keys(input).some((k) => !['materialId', 'revision'].includes(k))
+    )
+      throw new BadRequestException();
+    if (input.revision === undefined) throw new ConflictException();
+    return this.collections.set(user, 'material', input.materialId, {
+      revision: input.revision,
+      saved: true,
+    });
   }
-
-  @Delete(':materialId')
+  @Delete('bookmarks/:materialId')
   @HttpCode(HttpStatus.NO_CONTENT)
-  delete(
+  async delete(
     @CurrentUser() user: CurrentUserIdentity,
-    @Param() input: AddBookmarkDto,
-  ): Promise<void> {
-    return this.myLearningService.deleteBookmark(user.id, input.materialId);
+    @Param('materialId') id: string,
+    @Body() input: Record<string, unknown>,
+  ) {
+    if (input?.revision === undefined) throw new ConflictException();
+    await this.collections.set(user, 'material', id, {
+      revision: input.revision,
+      saved: false,
+    });
   }
 }

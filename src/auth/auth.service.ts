@@ -27,6 +27,8 @@ export class AuthService {
     const user = await this.repository.findUserByNameOrEmail(identity);
     if (
       !user ||
+      !user.passwordHash ||
+      !user.email ||
       !(await this.passwords.verify(input.password, user.passwordHash))
     ) {
       throw new UnauthorizedException('Invalid credentials');

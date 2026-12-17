@@ -10,19 +10,24 @@ import {
   Patch,
   Post,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { CreatePersonalLearningPathDto } from './dto/create-personal-learning-path.dto';
-import { UpdatePersonalLearningPathDto } from './dto/update-personal-learning-path.dto';
+import { Collections } from './collections';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { CurrentUserIdentity } from '../auth/decorators/current-user.decorator';
-import { SessionAuthGuard } from '../auth/guards/session-auth.guard';
+import { PilotSessionGuard } from '../auth/pilot/pilot-session.guard';
+import { LearnerActivityInterceptor } from '../auth/pilot/learner-activity.interceptor';
 import { PersonalLearningPathResponseDto } from './dto/personal-learning-path-response.dto';
 import { MyLearningService } from './my-learning.service';
 
 @Controller('me/learning-paths')
-@UseGuards(SessionAuthGuard)
+@UseGuards(PilotSessionGuard)
+@UseInterceptors(LearnerActivityInterceptor)
 export class MyLearningController {
-  constructor(private readonly myLearningService: MyLearningService) {}
+  constructor(
+    private readonly myLearningService: MyLearningService,
+    private readonly collections: Collections,
+  ) {}
 
   @Get()
   findAll(
@@ -32,11 +37,14 @@ export class MyLearningController {
   }
 
   @Post()
-  create(
+  async create(
     @CurrentUser() user: CurrentUserIdentity,
-    @Body() input: CreatePersonalLearningPathDto,
+    @Body() input: unknown,
   ): Promise<PersonalLearningPathResponseDto> {
-    return this.myLearningService.create(user.id, input);
+    return this.myLearningService.findOne(
+      user.id,
+      await this.collections.savePath(user, input),
+    );
   }
 
   @Get(':pathId')
@@ -48,12 +56,15 @@ export class MyLearningController {
   }
 
   @Patch(':pathId')
-  update(
+  async update(
     @CurrentUser() user: CurrentUserIdentity,
     @Param('pathId', new ParseUUIDPipe()) pathId: string,
-    @Body() input: UpdatePersonalLearningPathDto,
+    @Body() input: unknown,
   ): Promise<PersonalLearningPathResponseDto> {
-    return this.myLearningService.update(user.id, pathId, input);
+    return this.myLearningService.findOne(
+      user.id,
+      await this.collections.savePath(user, input, pathId),
+    );
   }
 
   @Delete(':pathId')
@@ -61,7 +72,8 @@ export class MyLearningController {
   delete(
     @CurrentUser() user: CurrentUserIdentity,
     @Param('pathId', new ParseUUIDPipe()) pathId: string,
+    @Body() input: unknown,
   ): Promise<void> {
-    return this.myLearningService.delete(user.id, pathId);
+    return this.collections.deletePath(user, pathId, input);
   }
 }

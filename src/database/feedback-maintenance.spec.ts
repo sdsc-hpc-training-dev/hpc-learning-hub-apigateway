@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 jest.mock('./data-source', () => ({
   parseDatabasePort: jest.fn(),
   parseDatabaseSslMode: jest.fn(),
@@ -55,6 +56,7 @@ describe('feedback maintenance CSV', () => {
 
   it('requires an explicit absolute operator export destination', () => {
     expect(() => trustedExportPath('feedback.csv')).toThrow('absolute');
-    expect(trustedExportPath('/tmp/feedback.csv')).toBe('/tmp/feedback.csv');
+    const output = resolve('feedback.csv');
+    expect(trustedExportPath(output)).toBe(output);
   });
 });

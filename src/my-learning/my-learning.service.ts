@@ -1,3 +1,4 @@
+import { SnapshotStatus } from '../database/entities/persistence.enums';
 import {
   BadRequestException,
   Injectable,
@@ -94,6 +95,8 @@ export class MyLearningService {
     return {
       id: path.id,
       title: path.title,
+      goal: path.goal,
+      revision: path.revision,
       description: path.description,
       createdAt: path.createdAt,
       updatedAt: path.updatedAt,
@@ -101,6 +104,18 @@ export class MyLearningService {
         .sort((left, right) => left.position - right.position)
         .map((item) => ({
           materialId: item.materialId,
+          ...(item.material?.snapshot?.status === SnapshotStatus.ACTIVE
+            ? {
+                material: {
+                  id: item.materialId,
+                  title: item.material.title,
+                  description: item.material.description,
+                  ...(item.material.iconKey !== undefined
+                    ? { iconKey: item.material.iconKey }
+                    : {}),
+                },
+              }
+            : {}),
           position: item.position,
         })),
     };

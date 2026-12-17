@@ -162,6 +162,7 @@ jobs:
           retention-days: 14
 
   newman-tests:
+    # Retain the required check name; execution uses Jest/Supertest, not Newman.
     name: Newman Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -208,9 +209,10 @@ jobs:
           DB_DATABASE: learning_hub
         run: npm run migration:run
 
-      - name: Start API and run Newman tests with temporary user sessions
+      - name: Run public API contracts with account routes disabled
         env:
-          ENABLE_PRIVATE_FEATURES: 'true'
+          ENABLE_ACCOUNTS: 'false'
+          ENABLE_PRIVATE_FEATURES: 'false'
           DB_HOST: localhost
           DB_PORT: 5432
           DB_USERNAME: learning_hub

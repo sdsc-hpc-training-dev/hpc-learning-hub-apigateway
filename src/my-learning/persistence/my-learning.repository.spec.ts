@@ -1,6 +1,6 @@
-import { BadRequestException } from '@nestjs/common';
 import { DataSource, EntityManager, In } from 'typeorm';
 import { TrainingMaterial } from '../../database/entities/catalog.entity';
+import { SnapshotStatus } from '../../database/entities/persistence.enums';
 import { Bookmark } from '../../database/entities/bookmark.entity';
 import {
   PersonalLearningPath,
@@ -72,7 +72,7 @@ it('scopes detail reads by both path and owner IDs', async () => {
   await repository.findById('owner-id', 'path-id');
   expect(paths.findOne).toHaveBeenCalledWith({
     where: { id: 'path-id', ownerUserId: 'owner-id' },
-    relations: { items: true },
+    relations: { items: { material: { snapshot: true } } },
   });
 });
 
@@ -80,12 +80,9 @@ it('creates the path and validated items in one transaction', async () => {
   const { repository, paths, items, materials, bookmarks, committed } = setup();
   const input = { title: 'Plan', items: [{ materialId: 'a', position: 0 }] };
   const result = await repository.create('owner-id', input);
-  expect(bookmarks.find).toHaveBeenCalledWith({
-    where: { userId: 'owner-id', materialId: In(['a']) },
-    select: { materialId: true },
-  });
+  expect(bookmarks.find).not.toHaveBeenCalled();
   expect(materials.find).toHaveBeenCalledWith({
-    where: { id: In(['a']) },
+    where: { id: In(['a']), snapshot: { status: SnapshotStatus.ACTIVE } },
     select: { id: true },
   });
   expect(paths.create).toHaveBeenCalledWith({
@@ -123,9 +120,9 @@ it('rejects unknown materials before creating a path', async () => {
       title: 'Plan',
       items: [{ materialId: 'missing', position: 0 }],
     }),
-  ).rejects.toThrow('One or more material IDs are invalid');
+  ).rejects.toThrow('One or more materials are not in the active catalog');
   expect(materials.find).toHaveBeenCalledWith({
-    where: { id: In(['missing']) },
+    where: { id: In(['missing']), snapshot: { status: SnapshotStatus.ACTIVE } },
     select: { id: true },
   });
   expect(paths.save).not.toHaveBeenCalled();
@@ -137,10 +134,7 @@ it('locks the owner-scoped path and replaces items atomically', async () => {
   await repository.update('owner-id', 'path-id', {
     items: [{ materialId: 'a', position: 2 }],
   });
-  expect(bookmarks.find).toHaveBeenCalledWith({
-    where: { userId: 'owner-id', materialId: In(['a']) },
-    select: { materialId: true },
-  });
+  expect(bookmarks.find).not.toHaveBeenCalled();
   expect(paths.findOne).toHaveBeenCalledWith({
     where: { id: 'path-id', ownerUserId: 'owner-id' },
     lock: { mode: 'pessimistic_write' },
@@ -202,9 +196,9 @@ it('validates replacement materials before deleting existing items', async () =>
     repository.update('owner-id', 'path-id', {
       items: [{ materialId: 'missing', position: 0 }],
     }),
-  ).rejects.toThrow('One or more material IDs are invalid');
+  ).rejects.toThrow('One or more materials are not in the active catalog');
   expect(materials.find).toHaveBeenCalledWith({
-    where: { id: In(['missing']) },
+    where: { id: In(['missing']), snapshot: { status: SnapshotStatus.ACTIVE } },
     select: { id: true },
   });
   expect(items.delete).not.toHaveBeenCalled();
@@ -213,96 +207,26 @@ it('validates replacement materials before deleting existing items', async () =>
   expect(committed).not.toHaveBeenCalled();
 });
 
-describe.each(['create', 'update'] as const)(
-  '%s bookmark validation',
-  (operation) => {
-    it('accepts multiple materials bookmarked by the owner', async () => {
-      const { repository, bookmarks, materials, committed } = setup();
-      bookmarks.find.mockResolvedValue([
-        { materialId: 'a' },
-        { materialId: 'b' },
-      ]);
-      materials.find.mockResolvedValue([{ id: 'a' }, { id: 'b' }]);
-      const input = {
-        title: 'Plan',
-        items: [
-          { materialId: 'a', position: 0 },
-          { materialId: 'b', position: 1 },
-        ],
-      };
-      const result =
-        operation === 'create'
-          ? await repository.create('owner-id', input)
-          : await repository.update('owner-id', 'path-id', input);
-      expect(result?.items).toEqual(
-        input.items.map((item) => ({ ...item, pathId: 'path-id' })),
-      );
-      expect(bookmarks.find).toHaveBeenCalledWith({
-        where: { userId: 'owner-id', materialId: In(['a', 'b']) },
-        select: { materialId: true },
-      });
-      expect(committed).toHaveBeenCalledTimes(1);
-    });
-
-    it.each([
-      {
-        name: 'no owner bookmark, even if another user bookmarked it',
-        ids: ['a'],
-        saved: [],
-      },
-      {
-        name: 'a mixture of bookmarked and unbookmarked materials',
-        ids: ['a', 'b'],
-        saved: [{ materialId: 'a' }],
-      },
-    ])(
-      'rejects $name before catalog checks or mutations',
-      async ({ ids, saved }) => {
-        const { repository, bookmarks, materials, paths, items, committed } =
-          setup();
-        bookmarks.find.mockResolvedValue(saved);
-        const input = {
-          title: 'Plan',
-          items: ids.map((materialId, position) => ({ materialId, position })),
-        };
-        const result =
-          operation === 'create'
-            ? repository.create('owner-id', input)
-            : repository.update('owner-id', 'path-id', input);
-        await expect(result).rejects.toBeInstanceOf(BadRequestException);
-        await expect(result).rejects.toThrow(
-          'Learning paths can only contain your bookmarked materials',
-        );
-        expect(bookmarks.find).toHaveBeenCalledWith({
-          where: { userId: 'owner-id', materialId: In(ids) },
-          select: { materialId: true },
-        });
-        expect(materials.find).not.toHaveBeenCalled();
-        expect(paths.create).not.toHaveBeenCalled();
-        expect(paths.save).not.toHaveBeenCalled();
-        expect(items.delete).not.toHaveBeenCalled();
-        expect(items.save).not.toHaveBeenCalled();
-        expect(committed).not.toHaveBeenCalled();
-      },
-    );
-  },
-);
-
-it('rechecks existing items supplied on update after their bookmark is removed', async () => {
-  const { repository, bookmarks, paths, items, path } = setup();
-  const originalItems = [{ materialId: 'a', position: 0 }];
-  Object.assign(path, { items: originalItems });
-  bookmarks.find.mockResolvedValue([]);
-  await expect(
-    repository.update('owner-id', 'path-id', {
-      items: [{ materialId: 'a', position: 0 }],
-    }),
-  ).rejects.toThrow(
-    'Learning paths can only contain your bookmarked materials',
-  );
-  expect(items.delete).not.toHaveBeenCalled();
-  expect(paths.save).not.toHaveBeenCalled();
-  expect(path.items).toEqual(originalItems);
+it('adds active catalog materials without bookmarks and retains existing retired steps', async () => {
+  const { repository, items, bookmarks, materials, committed } = setup();
+  items.find.mockResolvedValue([{ materialId: 'retired' }]);
+  materials.find.mockResolvedValue([{ id: 'new' }]);
+  await repository.update('owner-id', 'path-id', {
+    items: [
+      { materialId: 'new', position: 0 },
+      { materialId: 'retired', position: 1 },
+    ],
+  });
+  expect(bookmarks.find).not.toHaveBeenCalled();
+  expect(materials.find).toHaveBeenCalledWith({
+    where: { id: In(['new']), snapshot: { status: SnapshotStatus.ACTIVE } },
+    select: { id: true },
+  });
+  expect(items.save).toHaveBeenCalledWith([
+    { pathId: 'path-id', materialId: 'new', position: 0 },
+    { pathId: 'path-id', materialId: 'retired', position: 1 },
+  ]);
+  expect(committed).toHaveBeenCalledTimes(1);
 });
 
 it('does not commit the replacement if saving items fails', async () => {

@@ -40,6 +40,9 @@ export class LearningPathsService {
           material: {
             id: item.material.id,
             title: item.material.title,
+            ...(item.material.iconKey !== undefined
+              ? { iconKey: item.material.iconKey }
+              : {}),
             description: item.material.description,
           },
         })),

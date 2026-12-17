@@ -208,6 +208,9 @@ export class TrainingLibraryService {
     return {
       id: record.material.id,
       title: record.material.title,
+      ...(record.material.iconKey !== undefined
+        ? { iconKey: record.material.iconKey }
+        : {}),
       description: record.material.description,
       seriesIds: record.seriesIds,
       eventEditions: record.eventEditions

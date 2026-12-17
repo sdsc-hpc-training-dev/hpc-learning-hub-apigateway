@@ -9,6 +9,7 @@ import { UserRole } from '../../database/entities/user.entity';
 export interface CurrentUserIdentity {
   id: string;
   role: UserRole;
+  policyEpoch?: string;
 }
 
 export interface AuthenticatedRequest extends Request {

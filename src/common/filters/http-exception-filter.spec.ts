@@ -86,6 +86,17 @@ it.each([
 describe('HttpExceptionFilter', () => {
   const filter = new HttpExceptionFilter();
 
+  it('does not echo a CILogon callback query on an error', () => {
+    const { host, response } = hostFor(
+      '/api/v1/auth/cilogon/callback?code=redacted&state=redacted',
+    );
+    filter.catch(new NotFoundException(), host);
+    expect(asErrorResponse(response.body).path).toBe(
+      '/api/v1/auth/cilogon/callback',
+    );
+    expect(JSON.stringify(response.body)).not.toContain('redacted');
+  });
+
   it('formats a not-found exception', () => {
     const { host, response } = hostFor('/api/v1/event-editions/missing');
 
