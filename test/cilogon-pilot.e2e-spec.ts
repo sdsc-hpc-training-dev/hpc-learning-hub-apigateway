@@ -1957,6 +1957,80 @@ run('CILogon pilot with the restricted database login', () => {
     };
   }
 
+  it.each(['material', 'publicPath'])(
+    'keeps newest %s first across sub-millisecond saves and clock rollback',
+    async (kind) => {
+      const cookie = await signIn('order-' + kind);
+      const auth = (r: request.Test) =>
+        r
+          .set('Origin', origin)
+          .set('Cookie', cookie)
+          .set(contextHeader, contexts.get(cookie)!);
+      const route = prefix + '/me';
+      await auth(api().patch(route + '/profile'))
+        .send({ displayName: 'Alex', revision: 0 })
+        .expect(200);
+      const { id } = (await auth(api().get(route)).expect(200)).body as {
+        id: string;
+      };
+      const ids = [randomUUID(), randomUUID(), randomUUID()].sort();
+      const material = kind === 'material';
+      if (material)
+        await owner.query(
+          'INSERT INTO training_materials(id,snapshot_id,title) SELECT t,$1,t FROM unnest($2::text[]) t',
+          [fixture, ids],
+        );
+      else
+        await owner.query(
+          'INSERT INTO curated_learning_paths(id,title,is_published) SELECT t,t::text,true FROM unnest($1::uuid[]) t',
+          [ids],
+        );
+      const save = (target: string, revision: number) =>
+        auth(api().put(route + '/collections/' + kind + '/' + target))
+          .send({ saved: true, revision })
+          .expect(200);
+      const saved = async () => {
+        const result = await auth(api().post(route + '/collections/query'))
+          .send({ kind, view: 'saved', page: 1 })
+          .expect(200);
+        return (result.body as { items: { id: string }[] }).items.map(
+          (item) => item.id,
+        );
+      };
+      await save(ids[0]!, 0);
+      await save(ids[1]!, 1);
+      const [table, key] = material
+        ? ['bookmarks', 'material_id']
+        : ['public_path_saves', 'path_id'];
+      // Two distinct database times that both round down to the same JS Date.
+      await owner.query(
+        `UPDATE ${table} SET created_at = date_trunc('second', now()) + interval '1 day'
+         + CASE WHEN ${key} = $2 THEN interval '1 microsecond' ELSE interval '0' END
+         WHERE user_id = $1`,
+        [id, ids[1]],
+      );
+      expect(await saved()).toEqual([ids[1], ids[0]]);
+      await save(ids[2]!, 2);
+      expect(await saved()).toEqual([ids[2], ids[1], ids[0]]);
+      await save(ids[0]!, 0);
+      expect(await saved()).toEqual([ids[2], ids[1], ids[0]]);
+      if (material) {
+        await auth(api().post(route + '/learning-paths'))
+          .send({
+            operationId: randomUUID(),
+            collectionRevision: 3,
+            title: 'Mixed sources',
+            items: [
+              { position: 0, materialId: ids[0], source: 'bookmarks' },
+              { position: 1, materialId: fixture, source: 'library' },
+            ],
+          })
+          .expect(201);
+        expect(await saved()).toEqual([fixture, ids[2], ids[1], ids[0]]);
+      }
+    },
+  );
+
   const catalogSnapshot = process.env.PILOT_CATALOG_TEST;
   if (catalogSnapshot) {
     it(

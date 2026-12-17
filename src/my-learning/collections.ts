@@ -53,6 +53,12 @@ async function bump(db: EntityManager, owner: string) {
     [owner],
   );
 }
+// Called only under the owner's profile lock. A stalled or rewound clock
+// must not put a later save behind an earlier one. A path batch shares a time.
+function nextSaveTime(table: 'bookmarks' | 'public_path_saves') {
+  return `SELECT greatest(clock_timestamp(), max(created_at) + interval '1 microsecond') AS saved_at
+          FROM public.${table} WHERE user_id=$1`;
+}
 async function counts(db: EntityManager, owner: string) {
   const [row]: { personal: number; material: number; publicPath: number }[] =
     await db.query(
@@ -199,7 +205,9 @@ async function validateItems(
     );
     if (verified.length !== fromSaved.length) throw new ConflictException();
     await db.query(
-      'INSERT INTO bookmarks(user_id,material_id) SELECT $1,t FROM unnest($2::text[]) t ON CONFLICT (user_id,material_id) DO NOTHING',
+      `INSERT INTO bookmarks(user_id,material_id,created_at)
+       SELECT $1,t,saved_at FROM unnest($2::text[]) t CROSS JOIN (${nextSaveTime('bookmarks')}) batch
+       ON CONFLICT (user_id,material_id) DO NOTHING`,
       [owner, newIds],
     );
   }
@@ -224,8 +232,13 @@ export class Collections {
         (input.revision !== undefined && input.revision !== revision)
       )
         throw new ConflictException();
+      // Order before the driver converts PostgreSQL microseconds to JS milliseconds.
+      const [sql, target] =
+        kind === 'material'
+          ? [materialRows, 'm.id COLLATE "C"']
+          : [publicRows, 'p.id'];
       const rows: Item[] = await db.query(
-        kind === 'material' ? materialRows : publicRows,
+        saved ? `${sql} ORDER BY b.created_at DESC, ${target} ASC` : sql,
         [owner],
       );
       const matches = rows.filter((row) => {
@@ -238,13 +251,12 @@ export class Collections {
       const results = matches.filter(
         (i) => saved || input.includeSaved || !i.saved,
       );
-      results.sort(
-        (a, b) =>
-          (saved
-            ? Number(b.createdAt) - Number(a.createdAt)
-            : (a.title ?? '').localeCompare(b.title ?? '', 'en')) ||
-          a.id.localeCompare(b.id, 'en'),
-      );
+      if (!saved)
+        results.sort(
+          (a, b) =>
+            (a.title ?? '').localeCompare(b.title ?? '', 'en') ||
+            a.id.localeCompare(b.id, 'en'),
+        );
       const size = kind === 'publicPath' && !saved ? 3 : 6;
       const active = Math.min(
         page,
@@ -298,8 +310,8 @@ export class Collections {
       const current = await lock(db, writer);
       const [table, key] =
         kind === 'material'
-          ? ['bookmarks', 'material_id']
-          : ['public_path_saves', 'path_id'];
+          ? (['bookmarks', 'material_id'] as const)
+          : (['public_path_saves', 'path_id'] as const);
       const exists: unknown[] = await db.query(
         `SELECT 1 FROM public.${table} WHERE user_id=$1 AND ${key}=$2`,
         [owner, id],
@@ -316,7 +328,8 @@ export class Collections {
           );
           if (!available.length) throw new NotFoundException();
           await db.query(
-            `INSERT INTO public.${table}(user_id,${key}) VALUES ($1,$2)`,
+            `INSERT INTO public.${table}(user_id,${key},created_at)
+             SELECT $1,$2,saved_at FROM (${nextSaveTime(table)}) stamp`,
             [owner, id],
           );
         } else

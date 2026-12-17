@@ -98,7 +98,9 @@ it('separates stable pages, all-term matches, saved state and public paths', asy
   const run = (body: object) => {
     ask
       .mockResolvedValueOnce([{ collection_revision: 1, snapshot: 'new' }])
-      .mockResolvedValueOnce(rows)
+      .mockResolvedValueOnce(
+        'view' in body && body.view === 'saved' ? [...rows].reverse() : rows,
+      )
       .mockResolvedValueOnce([{ material: 5 }]);
     return call.query('a', { ...first, ...body });
   };
@@ -123,7 +125,16 @@ it('separates stable pages, all-term matches, saved state and public paths', asy
     '2',
     '0',
   ]);
+  expect(ask).toHaveBeenCalledWith(
+    expect.stringContaining('ORDER BY b.created_at DESC, m.id COLLATE "C" ASC'),
+    ['a'],
+  );
   expect((await run({ kind: 'publicPath' })).items).toHaveLength(3);
+  await run({ kind: 'publicPath', view: 'saved' });
+  expect(ask).toHaveBeenCalledWith(
+    expect.stringContaining('ORDER BY b.created_at DESC, p.id ASC'),
+    ['a'],
+  );
 });
 it('fails closed on missing policy and rejects stale writes, unavailable additions and bad targets', async () => {
   const { call, active } = setup();
