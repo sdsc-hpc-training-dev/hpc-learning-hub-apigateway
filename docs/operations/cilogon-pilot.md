@@ -179,6 +179,10 @@ operators must revoke outstanding sessions and rotate credentials.
 
 ## Local acceptance with fake credentials
 
+The HTTPS fixture needs the OpenSSL CLI on PATH (tested with 3.2). It generates a one-day test certificate for learning-hub.example.test in memory; the client trusts it only for the test. No trust-store change, external DNS or provider interaction is needed.
+
+For the full collection rehearsal, set PILOT_CATALOG_TEST to the exact VALIDATED snapshot ID in this disposable database before running the pilot suite. Use an isolated copy with no other consumers. The test temporarily marks the candidate active, saves against fictional owners and curated paths and restores the fixture snapshot in a finally block. Destroy the copy after use. Omit the variable for the small fixture; that does not prove full traversal.
+
 Use a new disposable, loopback-bound pgvector container and the pinned Node
 runtime. The following PowerShell commands use synthetic credentials only:
 
