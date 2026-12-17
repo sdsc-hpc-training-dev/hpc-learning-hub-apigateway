@@ -98,6 +98,11 @@ export function bodyFields(
   return input as Record<string, unknown>;
 }
 async function read(db: EntityManager, id: string, lock = false): Promise<Row> {
+  // Serialize address replacement and confirmation with the notice worker.
+  if (lock)
+    await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 1))', [
+      id,
+    ]);
   const rows: Row[] = await db.query(
     `SELECT display_name,email,topics,setup_completed_at,additional_email,
  address_version,verified_at,revision,cycle_start,preferences,send_window,clock_timestamp() AS now

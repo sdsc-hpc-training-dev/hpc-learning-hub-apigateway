@@ -1,3 +1,5 @@
+import { runTick } from '../src/account-lifecycle/scheduler';
+import type { Ports } from '../src/account-lifecycle/worker';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import {
@@ -25,6 +27,9 @@ suite('local disposal and renewal rehearsal', () => {
   afterAll(async () => {
     await db.end();
   });
+  it('uses separate restricted principals and reconciles uncertain transport before retry', async () => {
+    await tickRehearsal(db);
+  });
   it.each(['rejected', 'unknown', 'renewed', 'missed', 'rollback'])(
     'protects independent data after %s',
     (scenario) => rehearse(db, scenario),
@@ -49,6 +54,7 @@ function fixtures(scenario: string) {
         originals: [],
       }),
     reserve: () => Promise.resolve(true),
+    confirm: () => Promise.resolve(),
     key: randomBytes(32),
     transport: { send, lookup: () => Promise.resolve('absent' as const) },
   };
@@ -157,4 +163,100 @@ async function seed(
  VALUES($1,$2,$3,'a@example.test','b@example.test',now())`,
     [owner, start, generation],
   );
+}
+
+function principal(user: string, password: string) {
+  return new Pool({
+    host: '127.0.0.1',
+    port: Number(process.env.DB_PORT),
+    database: 'cilogon_pilot_test',
+    user,
+    password,
+  });
+}
+function lostReply(client: PoolClient) {
+  const proofs = new Set<string>();
+  let simulateCrash = true;
+  const send = jest.fn(async (key: string) => {
+    proofs.add(key);
+    const { rows } = await client.query<{ idle: boolean }>(
+      `SELECT state='idle' AND xact_start IS NULL AS idle FROM pg_stat_activity
+       WHERE usename='pilot_notice_dispatch' AND datname=current_database()`,
+    );
+    if (!rows[0]?.idle) throw new Error('Open transaction');
+    if (simulateCrash) {
+      simulateCrash = false;
+      throw new Error('Lost reply');
+    }
+    return 'rejected' as const;
+  });
+  return { proofs, send };
+}
+async function tickRehearsal(db: InstanceType<typeof Pool>) {
+  const owner = randomUUID(),
+    generation = randomUUID(),
+    start = new Date('2024-02-29T12:00:00Z');
+  const dispatch = principal('pilot_notice_dispatch', 'local_sink_only');
+  const disposal = principal('pilot_account_disposal', 'local_disposal_only');
+  const client = await db.connect(),
+    sender = await dispatch.connect(),
+    remover = await disposal.connect();
+  const fixture = fixtures('rejected');
+  const { proofs, send } = lostReply(client);
+  const ports: Ports = {
+    ...fixture.ports,
+    transport: {
+      lookup: (key) => Promise.resolve(proofs.has(key) ? 'accepted' : 'absent'),
+      send,
+    },
+  };
+  const [first, ...later] = reminders(start);
+  const tick = (date: Date) =>
+    runTick(sender, 'dispatch', ports, true, () => date);
+  try {
+    await seed(client, owner, generation, start);
+    await expect(
+      sender.query('DELETE FROM public.users WHERE false'),
+    ).rejects.toMatchObject({ code: '42501' });
+    await expect(
+      remover.query('SELECT email FROM public.learner_profiles LIMIT 0'),
+    ).rejects.toMatchObject({ code: '42501' });
+    await expect(runTick(sender, 'disposal', ports, true)).rejects.toThrow(
+      'principal',
+    );
+    expect((await runTick(sender, 'dispatch', ports)).attempted).toBe(0);
+    expect((await tick(first!)).held).toBeGreaterThan(0);
+    expect((await tick(first!)).attempted).toBe(1);
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const date of later) await tick(date);
+    expect(send).toHaveBeenCalledTimes(8);
+    const due = () => deadline(start);
+    const stopped = {
+      ...ports,
+      controls: async () => ({
+        ...(await ports.controls(generation)),
+        disposal: false,
+      }),
+    };
+    expect(
+      (await runTick(remover, 'disposal', stopped, true, due)).disposed,
+    ).toBe(0);
+    const totals = await runTick(remover, 'disposal', ports, true, due);
+    expect(totals).toMatchObject({ disposed: 1, failed: 0 });
+    expect(JSON.stringify(totals)).not.toContain(generation);
+  } finally {
+    await client.query('DELETE FROM notice_attempts WHERE generation=$1', [
+      generation,
+    ]);
+    await client.query('DELETE FROM disposal_exclusions WHERE generation=$1', [
+      generation,
+    ]);
+    await client.query('DELETE FROM auth_identities WHERE user_id=$1', [owner]);
+    await client.query('DELETE FROM users WHERE id=$1', [owner]);
+    sender.release();
+    remover.release();
+    client.release();
+    await dispatch.end();
+    await disposal.end();
+  }
 }

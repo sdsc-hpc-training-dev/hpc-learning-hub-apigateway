@@ -7,6 +7,7 @@ declare module 'pg' {
     release(): void;
   }
   export const Pool: new (options: unknown) => {
+    query: PoolClient['query'];
     connect(): Promise<PoolClient>;
     end(): Promise<void>;
   };

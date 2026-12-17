@@ -11,7 +11,10 @@ export async function reconcile(
   key: string,
   address: string,
   due: Date,
+  authorize: () => Promise<boolean> = () => Promise.resolve(true),
 ) {
   const proof = await transport.lookup(key);
-  return proof === 'absent' ? transport.send(key, address, notice(due)) : proof;
+  if (proof !== 'absent') return proof;
+  if (!(await authorize())) return 'unknown';
+  return transport.send(key, address, notice(due));
 }

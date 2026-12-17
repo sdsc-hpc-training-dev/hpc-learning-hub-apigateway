@@ -15,8 +15,9 @@ type Controls = {
   hold: boolean;
   originals: number[] | null;
 };
-type Ports = {
+export type Ports = {
   controls: (generation: string) => Promise<Controls>;
+  confirm: (generation: string) => Promise<void>;
   reserve: (generation: string, expires: number) => Promise<boolean>;
   key: Buffer;
   transport: Transport;
@@ -33,6 +34,8 @@ type Entry = {
   milestone: number;
   destination_key: string;
   attempted_at: Date | null;
+  recipient_count: number | null;
+  outcome: string | null;
 };
 
 // One locked generation, no HTTP surface. Operators must supply independent,
@@ -42,17 +45,26 @@ export async function evaluateCycle(
   generation: string,
   ports: Ports,
   clock = () => new Date(),
+  job?: 'dispatch' | 'disposal',
 ) {
   if (ports.key.length < 32 || !generation)
     throw new Error('Invalid worker configuration');
-  await db.query('BEGIN');
+  // Use a dedicated checked-out connection. Only a session lock spans I/O;
+  // sign-in and address changes take its transaction-scoped counterpart.
+  const owner = await db.query<{ user_id: string }>(
+    'SELECT user_id FROM public.learner_profiles WHERE cycle_generation=$1',
+    [generation],
+  );
+  const id = owner.rows[0]?.user_id;
+  if (!id)
+    return { missed: 0, attempted: 0, rejected: 0, held: 1, disposed: 0 };
+  await db.query('SELECT pg_advisory_lock(hashtextextended($1, 1))', [id]);
   try {
-    const result = await locked(db, generation, ports, clock);
-    await db.query('COMMIT');
-    return result;
+    return await locked(db, generation, ports, clock, job);
   } catch {
-    await db.query('ROLLBACK');
     throw new Error('Lifecycle reconciliation required');
+  } finally {
+    await db.query('SELECT pg_advisory_unlock(hashtextextended($1, 1))', [id]);
   }
 }
 async function locked(
@@ -60,37 +72,35 @@ async function locked(
   generation: string,
   ports: Ports,
   clock: () => Date,
+  job?: 'dispatch' | 'disposal',
 ) {
-  const stats = { attempted: 0, rejected: 0, held: 0, disposed: 0 };
+  const stats = { missed: 0, attempted: 0, rejected: 0, held: 0, disposed: 0 };
   const hold = () => ({ ...stats, held: 1 });
-  const identity = await db.query<{ issuer: string; subject: string }>(
-    `SELECT issuer,subject FROM auth_identities i JOIN learner_profiles p USING(user_id) WHERE p.cycle_generation=$1`,
-    [generation],
-  );
-  if (identity.rows.length !== 1) return hold();
-  const { issuer, subject } = identity.rows[0]!;
-  await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
-    JSON.stringify([issuer, subject]),
-  ]);
   const { rows } = await db.query<Cycle>(
-    `SELECT p.user_id,p.cycle_start,p.email,p.additional_email,p.address_version,p.verified_at
- FROM learner_profiles p JOIN users u ON u.id=p.user_id JOIN auth_identities i ON i.user_id=u.id
- WHERE p.cycle_generation=$1 AND i.issuer=$2 AND i.subject=$3 AND u.role='LEARNER' FOR UPDATE OF p,u`,
-    [generation, issuer, subject],
+    job === 'disposal'
+      ? `SELECT p.user_id,p.cycle_start FROM learner_profiles p JOIN users u ON u.id=p.user_id
+      WHERE p.cycle_generation=$1 AND u.role='LEARNER'`
+      : `SELECT p.user_id,p.cycle_start,p.email,p.additional_email,p.address_version,p.verified_at
+ FROM learner_profiles p JOIN users u ON u.id=p.user_id
+ WHERE p.cycle_generation=$1 AND u.role='LEARNER'`,
+    [generation],
   );
   const cycle = rows[0];
   if (rows.length !== 1 || !cycle?.cycle_start) return hold();
   const now = clock().getTime();
   const due = deadline(cycle.cycle_start);
   const dates = reminders(cycle.cycle_start);
-  const addresses = distinctContacts(
-    cycle.email,
-    cycle.additional_email,
-    !!cycle.verified_at,
-  );
+  const addresses =
+    job === 'disposal'
+      ? []
+      : distinctContacts(
+          cycle.email,
+          cycle.additional_email,
+          !!cycle.verified_at,
+        );
   const controls = await ports.controls(generation);
   if (
-    !addresses.length ||
+    (job !== 'disposal' && !addresses.length) ||
     controls.available !== true ||
     controls.hold !== false ||
     !Number.isFinite(now)
@@ -103,8 +113,6 @@ async function locked(
     clock,
     stats,
     hold,
-    issuer,
-    subject,
     cycle,
     now,
     due,
@@ -122,8 +130,6 @@ interface Batch {
   clock: () => Date;
   stats: Stats;
   hold: () => Stats;
-  issuer: string;
-  subject: string;
   cycle: Cycle;
   now: number;
   due: Date;
@@ -132,6 +138,7 @@ interface Batch {
   controls: Controls;
 }
 interface Stats {
+  missed: number;
   attempted: number;
   rejected: number;
   held: number;
@@ -143,8 +150,6 @@ async function dispose({
   ports,
   stats,
   hold,
-  issuer,
-  subject,
   cycle,
   now,
   dates,
@@ -153,7 +158,7 @@ async function dispose({
   const expiry = exclusionExpiry(now, controls.originals);
   if (!expiry || controls.disposal !== true) return hold();
   const attempts = await db.query<Entry>(
-    'SELECT milestone,destination_key,attempted_at FROM notice_attempts WHERE generation=$1 AND closed_at IS NULL',
+    'SELECT milestone,destination_key,attempted_at,recipient_count,outcome FROM notice_attempts WHERE generation=$1 AND closed_at IS NULL',
     [generation],
   );
   for (const [index, milestone] of milestones.entries()) {
@@ -162,12 +167,15 @@ async function dispose({
       !records.length ||
       records.some(
         (r) =>
+          r.recipient_count !== records.length ||
+          !r.outcome ||
+          r.outcome === 'unknown' ||
           !r.attempted_at ||
           r.attempted_at < dates.at(index)! ||
           r.attempted_at.getTime() >= dates.at(index)!.getTime() + 86400000,
       )
     )
-      return hold();
+      return { ...hold(), missed: 1 };
   }
   if (!(await ports.reserve(generation, expiry))) return hold();
   const final = await ports.controls(generation);
@@ -178,21 +186,22 @@ async function dispose({
     exclusionExpiry(now, final.originals) !== expiry
   )
     return hold();
-  await db.query(
-    'INSERT INTO disposal_exclusions(generation,disposed_at,expires_at) VALUES($1,$2,$3)',
-    [generation, new Date(now), new Date(expiry)],
+  return commitDisposal(db, generation, cycle.user_id, now, expiry, stats);
+}
+
+async function commitDisposal(
+  db: PoolClient,
+  generation: string,
+  ownerId: string,
+  now: number,
+  expiry: number,
+  stats: Stats,
+) {
+  const { rows } = await db.query<{ disposed: boolean }>(
+    'SELECT public.dispose_due($1,$2,$3,$4) disposed',
+    [generation, ownerId, new Date(now), new Date(expiry)],
   );
-  await closeHistory(db, generation, new Date(now));
-  const removed = await db.query(
-    'DELETE FROM auth_identities WHERE user_id=$1 AND issuer=$2 AND subject=$3',
-    [cycle.user_id, issuer, subject],
-  );
-  const owner = await db.query(
-    `DELETE FROM users WHERE id=$1 AND role='LEARNER' AND EXISTS (SELECT 1 FROM learner_profiles WHERE user_id=$1 AND cycle_generation=$2)`,
-    [cycle.user_id, generation],
-  );
-  if (removed.rowCount !== 1 || owner.rowCount !== 1)
-    throw new Error('Ownership changed');
+  if (!rows[0]?.disposed) throw new Error('Disposal not confirmed');
   return { ...stats, disposed: 1 };
 }
 function canDispatch(latest: Controls, at: Date, start: Date) {
@@ -203,6 +212,27 @@ function canDispatch(latest: Controls, at: Date, start: Date) {
     at >= start &&
     at.getTime() < start.getTime() + 86400000
   );
+}
+async function obligations(
+  db: PoolClient,
+  generation: string,
+  milestone: number,
+  destinations: string[],
+) {
+  // The entire recipient set is durable before the first network call.
+  await db.query(
+    `INSERT INTO notice_attempts(generation,milestone,destination_key,recipient_count)
+      SELECT $1,$2,d,$4 FROM unnest($3::text[]) d
+      WHERE NOT EXISTS(SELECT FROM notice_attempts WHERE generation=$1 AND milestone=$2)
+      ON CONFLICT DO NOTHING`,
+    [generation, milestone, destinations, destinations.length],
+  );
+  const { rows } = await db.query<Entry>(
+    `SELECT destination_key,attempted_at,recipient_count,outcome FROM notice_attempts
+       WHERE generation=$1 AND milestone=$2 AND closed_at IS NULL`,
+    [generation, milestone],
+  );
+  return rows;
 }
 async function dispatch({
   db,
@@ -227,56 +257,55 @@ async function dispatch({
   );
   if (index < 0 || controls.dispatch !== true) return stats;
   const milestone = milestones.at(index);
-  for (const address of addresses) {
-    const destination = key(
+  const destinations = addresses.map((address) =>
+    key(
       milestone,
       address.toLowerCase(),
       address === cycle.email ? 0 : cycle.address_version,
-    );
-    await db.query(
-      `INSERT INTO notice_attempts(generation,milestone,destination_key) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,
-      [generation, milestone, destination],
-    );
-  }
-  for (const address of addresses) {
-    const destination = key(
-      milestone,
-      address.toLowerCase(),
-      address === cycle.email ? 0 : cycle.address_version,
-    );
-    const opaque = key('transport', destination);
-    const entry = await db.query<Entry>(
-      `SELECT attempted_at FROM notice_attempts WHERE generation=$1 AND destination_key=$2`,
-      [generation, destination],
-    );
-    if (entry.rows[0]?.attempted_at) continue;
-    const latest = await ports.controls(generation);
-    const at = clock();
-    if (!canDispatch(latest, at, dates.at(index)!)) return hold();
-    const proof = await reconcile(ports.transport, opaque, address, due).catch(
-      () => 'unknown',
-    );
-    if (!['accepted', 'dispatched', 'rejected'].includes(proof)) {
+    ),
+  );
+  const rows = await obligations(db, generation, milestone!, destinations);
+  const permitted = async () =>
+    canDispatch(await ports.controls(generation), clock(), dates.at(index)!);
+  for (const [position, address] of addresses.entries()) {
+    const destination = destinations.at(position);
+    const entry = rows.find((row) => row.destination_key === destination);
+    if (!entry || entry.recipient_count !== rows.length) {
       stats.held++;
       continue;
     }
-    await db.query(
-      'UPDATE notice_attempts SET attempted_at=$3 WHERE generation=$1 AND destination_key=$2',
-      [generation, destination, at],
+    if (entry.attempted_at) continue;
+    if (!(await permitted())) return hold();
+    const at = clock();
+    const proof = await reconcile(
+      ports.transport,
+      key('transport', destination),
+      address,
+      due,
+      permitted,
+    ).catch(() => 'unknown' as const);
+    const result = await db.query(
+      `UPDATE notice_attempts SET attempted_at=$3,outcome=$4
+       WHERE generation=$1 AND destination_key=$2 AND closed_at IS NULL AND attempted_at IS NULL
+       AND EXISTS(SELECT 1 FROM learner_profiles WHERE cycle_generation=$1 AND user_id=$5)`,
+      [
+        generation,
+        destination,
+        proof === 'unknown' ? null : at,
+        proof,
+        cycle.user_id,
+      ],
     );
+    if (result.rowCount !== 1 || proof === 'unknown') {
+      stats.held++;
+      continue;
+    }
     stats.attempted++;
     if (proof === 'rejected') stats.rejected++;
   }
   return stats;
 }
 
-async function closeHistory(db: PoolClient, generation: string, closed: Date) {
-  await db.query(
-    `UPDATE notice_attempts SET closed_at=$2,destination_key=gen_random_uuid()::text,transport_key=gen_random_uuid()
- WHERE generation=$1 AND closed_at IS NULL`,
-    [generation, closed],
-  );
-}
 export async function maintainHistory(db: PoolClient) {
   await db.query(
     `DELETE FROM notice_attempts WHERE closed_at<=clock_timestamp()-interval '720 hours'`,

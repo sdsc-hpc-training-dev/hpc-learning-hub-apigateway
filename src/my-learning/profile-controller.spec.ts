@@ -48,6 +48,7 @@ function setup() {
     query
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ epoch: '1' }])
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ ...row, ...patch }]);
   return { query, locked, send, profile, response, db };
 }
@@ -110,7 +111,8 @@ it.each([null, 'new@example.test', undefined])(
       vocabularyVersion: 'pilot-1',
       preferences: { topics: ['python'] },
     });
-    expect(query.mock.calls[3]?.[1]).toEqual([
+    expect(query.mock.calls[2]?.[0]).toContain('pg_advisory_xact_lock');
+    expect(query.mock.calls[4]?.[1]).toEqual([
       'one',
       'Kim',
       additionalEmail === undefined ? row.additional_email : additionalEmail,
