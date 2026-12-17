@@ -70,6 +70,62 @@ it('projects only known topics and handles an unavailable or incomplete account'
     inactivityDeadline: null,
   });
 });
+it('keeps historical choices separate, rejects ambiguous groups and conceals both when disabled', async () => {
+  const { query, profile } = setup();
+  const old = {
+    ...row,
+    display_name: 'Kim-L',
+    preferences: {
+      experience: ['new', 'few'],
+      resources: ['none', 'expanse'],
+      formats: ['live', 'live'],
+      goals: null,
+      previous: ['archive'],
+    },
+  };
+  query.mockResolvedValue([old]);
+  expect(await profile.get(user)).toMatchObject({
+    displayName: null,
+    previousName: 'Kim-L',
+    setupComplete: false,
+    preferences: {
+      topics: ['python'],
+      experience: [],
+      resources: [],
+      formats: ['live'],
+      goals: [],
+    },
+    previousChoices: [
+      { group: 'topics', values: row.topics },
+      { group: 'experience', values: ['new', 'few'] },
+      { group: 'resources', values: ['none', 'expanse'] },
+      { group: 'formats', values: ['live', 'live'] },
+      { group: 'goals', values: [] },
+      { group: 'previous', values: ['archive'] },
+    ],
+  });
+  process.env.ENABLE_LEARNING_PREFERENCES = 'false';
+  const disabled = await profile.get(user);
+  expect(disabled.preferences).toEqual({});
+  expect(disabled).not.toHaveProperty('previousChoices');
+  expect(old.preferences.formats).toEqual(['live', 'live']);
+});
+
+it('does not flag valid combinations for review', async () => {
+  const { query, profile } = setup();
+  query.mockResolvedValue([
+    {
+      ...row,
+      topics: [],
+      preferences: {
+        resources: ['expanse', 'cloud'],
+        topics: ['python', 'linux'],
+      },
+    },
+  ]);
+  expect(await profile.get(user)).not.toHaveProperty('previousChoices');
+});
+
 it('checks ownership, contact validation, optional availability and revision before a save', async () => {
   const { profile, locked } = setup();
   for (const input of [

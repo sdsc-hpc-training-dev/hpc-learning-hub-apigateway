@@ -66,6 +66,7 @@ run('CILogon pilot with the restricted database login', () => {
       }
     | undefined;
   const contexts = new Map<string, string>();
+  const testContacts = new Map<string, string>();
   const api = () => request(app.getHttpServer());
 
   it('stores public bug reports without granting the pilot runtime report-read access', async () => {
@@ -155,7 +156,10 @@ run('CILogon pilot with the restricted database login', () => {
                 code === 'other-idp'
                   ? 'http://google.com/accounts/o8/id'
                   : 'urn:mace:incommon:ucsd.edu',
-              email: code === 'profile-a' ? 'learner@example.test' : undefined,
+              email:
+                code === 'profile-a'
+                  ? 'learner@example.test'
+                  : testContacts.get(code),
             },
           );
           if (pauseExchange?.code === code) {
@@ -501,6 +505,113 @@ run('CILogon pilot with the restricted database login', () => {
       await owner.query('DROP FUNCTION public.pilot_write_fault() CASCADE');
     }
   }
+
+  it('resumes across new sessions after every setup boundary and updates only the verified contact', async () => {
+    const subject = 'returning-owner';
+    const path = prefix + '/me/profile';
+    const auth = (r: request.Test, key: string) =>
+      r
+        .set('Origin', origin)
+        .set('Cookie', key)
+        .set(contextHeader, contexts.get(key)!);
+    const returning = async () => {
+      const key = await signIn(subject);
+      const read = await auth(api().get(path), key).expect(200);
+      const me = await auth(api().get(prefix + '/me'), key).expect(200);
+      return {
+        key,
+        id: (me.body as { id: string }).id,
+        profile: read.body as { revision: number; setupComplete: boolean },
+      };
+    };
+    const first = await returning();
+    expect(first.profile.setupComplete).toBe(false);
+    const retry = await returning();
+    expect(retry.profile.setupComplete).toBe(false);
+    await auth(api().patch(path), retry.key)
+      .send({ revision: 0, displayName: 'Alex Lee' })
+      .expect(200);
+    const saved = {};
+    for (const [group, id] of Object.entries({
+      topics: 'python',
+      experience: 'new',
+      goals: 'speed',
+      resources: 'expanse',
+      formats: 'paths',
+    })) {
+      const current = await returning();
+      expect(current.id).toBe(first.id);
+      expect(current.profile).toMatchObject({
+        setupComplete: true,
+        displayName: 'Alex Lee',
+        preferences: saved,
+      });
+      const preferences = { [group]: [id] };
+      await auth(api().patch(path), current.key)
+        .send({
+          revision: current.profile.revision,
+          preferences,
+          vocabularyVersion: 'pilot-1',
+        })
+        .expect(200);
+      Object.assign(saved, preferences);
+    }
+    for (const address of ['before@example.test', 'now@example.test', null]) {
+      if (address) testContacts.set(subject, address);
+      else testContacts.delete(subject);
+      const current = await returning();
+      expect(current.id).toBe(first.id);
+      expect(current.profile).toMatchObject({
+        email: address,
+        setupComplete: true,
+        preferences: saved,
+      });
+    }
+    await owner.query(
+      "UPDATE learner_profiles SET display_name='A-B',preferences=$1 WHERE user_id=$2",
+      [
+        {
+          ...saved,
+          topics: ['python', 'former'],
+          experience: ['few', 'expert'],
+        },
+        first.id,
+      ],
+    );
+    const legacy = await returning();
+    expect(legacy.profile).toMatchObject({
+      previousName: 'A-B',
+      displayName: null,
+      setupComplete: false,
+      preferences: { topics: ['python'], experience: [] },
+      previousChoices: expect.arrayContaining([
+        { group: 'topics', values: ['python', 'former'] },
+      ]) as unknown,
+    });
+    await auth(api().get(prefix + '/me/bookmarks'), legacy.key).expect(403);
+    const repaired = await auth(api().patch(path), legacy.key)
+      .send({ revision: legacy.profile.revision, displayName: 'Alex' })
+      .expect(200);
+    expect(repaired.body).toMatchObject({
+      setupComplete: true,
+      preferences: { topics: ['python'] },
+    });
+    expect(
+      await owner.query(
+        'SELECT preferences FROM learner_profiles WHERE user_id=$1',
+        [first.id],
+      ),
+    ).toMatchObject({
+      rows: [
+        {
+          preferences: {
+            topics: ['python', 'former'],
+            experience: ['few', 'expert'],
+          },
+        },
+      ],
+    });
+  });
 
   it('isolates all preference groups, fails combined edits atomically and preserves hidden answers', async () => {
     const a = await signIn('prefs-owner');

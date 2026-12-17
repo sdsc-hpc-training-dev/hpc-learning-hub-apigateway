@@ -62,10 +62,38 @@ interface Row {
 function enabled() {
   return process.env.ENABLE_LEARNING_PREFERENCES === 'true';
 }
-function choices(row: Row): Choices {
+function reviewedChoices(row: Row) {
+  const current: Choices = {};
+  const previous: { group: string; values: string[] }[] = [];
+  const stored = { topics: row.topics, ...row.preferences };
+  for (const [group, raw] of Object.entries(stored)) {
+    const values: unknown = raw;
+    const allowed = new Set(
+      Object.keys(
+        Object.entries(vocabulary).find(([key]) => key === group)?.[1] ?? {},
+      ),
+    );
+    const options = Array.isArray(values)
+      ? values.filter((v: unknown): v is string => typeof v === 'string')
+      : [];
+    const known = options.filter((v) => allowed.has(v));
+    const conflict =
+      known.length > 1 &&
+      (group === 'experience' ||
+        (group === 'resources' && known.includes('none')));
+    if (allowed.size)
+      Object.assign(current, { [group]: conflict ? [] : [...new Set(known)] });
+    if (
+      !Array.isArray(values) ||
+      values.length !== new Set(known).size ||
+      conflict ||
+      !allowed.size
+    )
+      previous.push({ group, values: options });
+  }
   return {
-    topics: row.topics.filter((k) => Object.hasOwn(vocabulary.topics, k)),
-    ...row.preferences,
+    preferences: current,
+    ...(previous.length ? { previousChoices: previous } : {}),
   };
 }
 function project(row: Row) {
@@ -81,7 +109,10 @@ function project(row: Row) {
     inactivityDeadline: row.cycle_start ? deadline(row.cycle_start) : null,
     preferencesAvailable: enabled(),
     vocabularyVersion,
-    preferences: enabled() ? choices(row) : {},
+    ...(!validName(displayName) && row.display_name
+      ? { previousName: row.display_name }
+      : {}),
+    ...(enabled() ? reviewedChoices(row) : { preferences: {} }),
   };
 }
 export function bodyFields(
