@@ -13,6 +13,7 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { CONFIRMATION_SINK } from '../src/my-learning/learner-profile.controller';
 import type { ConfirmationInbox } from '../src/my-learning/confirmation-sink';
+import { pilotProxy } from './fixtures/pilot-https';
 import { AppModule } from '../src/app.module';
 import { AccountsRepository } from '../src/auth/pilot/accounts.repository';
 import {
@@ -223,6 +224,73 @@ run('CILogon pilot with the restricted database login', () => {
     );
     return sessionCookie;
   }
+
+  it('checks the private HTTPS boundary, provider failures and safe logout retry', async () => {
+    await app.listen(0, '127.0.0.1');
+    const proxy = await pilotProxy(Number(new URL(await app.getUrl()).port));
+    const { send } = proxy;
+    try {
+      const login = '/auth/cilogon/login';
+      const back = '/auth/cilogon/callback';
+      expect((await send(login, {}, 'POST')).status).toBe(404);
+      expect((await send('/me')).status).toBe(401);
+      const count = async () =>
+        (await owner.query(
+          'SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM learner_profiles) AS profiles,(SELECT count(*) FROM auth_sessions) AS sessions',
+        )) as { rows: unknown[] };
+      const before = (await count()).rows;
+      async function attempt(code: string) {
+        const start = await send(login, { 'sec-fetch-site': 'same-origin' });
+        expect(start.status).toBe(303);
+        const state = new URL(start.headers.location!).searchParams.get(
+          'state',
+        )!;
+        const binding = start.headers['set-cookie']![0]!.split(';')[0]!;
+        const url = back + '?state=' + state + '&code=' + code;
+        const response = await send(url, { Cookie: binding });
+        expect(response.headers['cache-control']).toBe('private, no-store');
+        expect(response.headers['referrer-policy']).toBe('no-referrer');
+        expect(response.body).not.toContain(state);
+        expect(response.body).not.toContain('internal test provider detail');
+        return { response, url, binding };
+      }
+      expect((await attempt('other-idp')).response.headers.location).toBe(
+        '/account?status=denied',
+      );
+      expect((await attempt('outage')).response.headers.location).toBe(
+        '/account?status=unavailable',
+      );
+      expect((await send('/health')).status).toBe(200);
+      expect((await count()).rows).toEqual(before);
+      const { response, url, binding } = await attempt('tls-pilot');
+      expect(response.headers.location).toBe('/my-learning');
+      const token = response.headers['set-cookie']![0]!;
+      expect(token).toMatch(/__Host-session=.*HttpOnly; Secure; SameSite=Lax/);
+      const Cookie = token.split(';')[0]!;
+      expect((await send(url, { Cookie: binding })).headers.location).toBe(
+        '/account?status=denied',
+      );
+      const me = await send('/me', { Cookie });
+      expect(me.status).toBe(200);
+      const headers = {
+        Cookie,
+        Origin: origin,
+        [contextHeader]: (JSON.parse(me.body) as { sessionContext: string })
+          .sessionContext,
+      };
+      const logout = () => send('/auth/logout', headers, 'POST');
+      proxy.failLogout();
+      expect((await logout()).status).toBe(503);
+      expect((await send('/me', { Cookie })).status).toBe(200);
+      expect((await logout()).status).toBe(204);
+      expect((await send('/me', { Cookie })).status).toBe(401);
+      expect(proxy.audit.join(' ')).not.toMatch(
+        /\?|__Host-|tls-pilot|code=|state=/,
+      );
+    } finally {
+      await proxy.close();
+    }
+  });
 
   it('refuses old attempts and sessions after withdrawal and reopening', async () => {
     const session = await signIn('withdrawn');
@@ -641,7 +709,7 @@ run('CILogon pilot with the restricted database login', () => {
         'SELECT operation_id FROM public.path_operations WHERE operation_id=$1',
         [draft.operationId],
       );
-      expect(receipts.rows).toEqual([]);
+      expect(receipts).toMatchObject({ rows: [] });
     }
     const created = await auth(api().post(paths)).send(draft).expect(201);
     const { id } = created.body as { id: string };
