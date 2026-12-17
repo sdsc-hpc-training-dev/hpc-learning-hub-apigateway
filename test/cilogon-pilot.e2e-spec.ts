@@ -416,6 +416,24 @@ run('CILogon pilot with the restricted database login', () => {
     });
   });
 
+  // Only installed by the owner of the disposable pilot fixture. Force a real
+  // statement failure after the write, including any preceding work in its tx.
+  async function failWrite(
+    event: string,
+    table: string,
+    attempt: () => Promise<unknown>,
+  ) {
+    await owner.query(`CREATE FUNCTION public.pilot_write_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fixture write fault'; END $$`);
+    try {
+      await owner.query(`CREATE TRIGGER pilot_write_fault AFTER ${event} ON public.${table}
+        FOR EACH ROW EXECUTE FUNCTION public.pilot_write_fault()`);
+      await attempt();
+    } finally {
+      await owner.query('DROP FUNCTION public.pilot_write_fault() CASCADE');
+    }
+  }
+
   it('isolates all preference groups, fails combined edits atomically and preserves hidden answers', async () => {
     const a = await signIn('prefs-owner');
     const b = await signIn('prefs-other');
@@ -480,6 +498,11 @@ run('CILogon pilot with the restricted database login', () => {
         preferences: { topics: [] },
       })
       .expect(400);
+    await failWrite('UPDATE OF preferences', 'learner_profiles', async () =>
+      patch(a)
+        .send({ ...combined, preferences: { topics: ['python'] } })
+        .expect(500),
+    );
     expect((await get(a).expect(200)).body).toMatchObject(original);
     expect((await get(b).expect(200)).body).toMatchObject({
       revision: 1,
@@ -602,6 +625,24 @@ run('CILogon pilot with the restricted database login', () => {
       })
       .expect(400);
     await auth(api().get(route + '/bookmarks')).expect(200, []);
+    for (const [event, table] of [
+      ['INSERT', 'bookmarks'],
+      ['INSERT', 'personal_learning_paths'],
+      ['INSERT', 'personal_path_items'],
+      ['UPDATE OF collection_revision', 'learner_profiles'],
+      ['INSERT', 'path_operations'],
+    ] as const) {
+      await failWrite(event, table, async () =>
+        auth(api().post(paths)).send(draft).expect(500),
+      );
+      await auth(api().get(paths)).expect(200, []);
+      await auth(api().get(route + '/bookmarks')).expect(200, []);
+      const receipts = await owner.query(
+        'SELECT operation_id FROM public.path_operations WHERE operation_id=$1',
+        [draft.operationId],
+      );
+      expect(receipts.rows).toEqual([]);
+    }
     const created = await auth(api().post(paths)).send(draft).expect(201);
     const { id } = created.body as { id: string };
     expect(
