@@ -848,7 +848,22 @@ run('CILogon pilot with the restricted database login', () => {
       .send({ saved: true, revision: 1 })
       .expect(409);
     const path = paths + '/' + id;
+    const duplicate = await auth(api().post(paths), b)
+      .send({ ...draft, operationId: randomUUID() })
+      .expect(201);
+    const otherPath = paths + '/' + (duplicate.body as { id: string }).id;
+    expect(otherPath).not.toBe(path);
     await auth(api().get(path), b).expect(404);
+    await auth(api().get(otherPath)).expect(404);
+    await auth(api().patch(path), b)
+      .send({
+        ...draft,
+        operationId: randomUUID(),
+        revision: 1,
+        collectionRevision: 1,
+      })
+      .expect(404);
+    await auth(api().delete(path), b).send({ revision: 1 }).expect(404);
     const change = {
       ...draft,
       title: 'Edited',
@@ -864,6 +879,20 @@ run('CILogon pilot with the restricted database login', () => {
     await auth(api().delete(path)).send({ revision: 1 }).expect(409);
     await auth(api().delete(path)).send({ revision: 2 }).expect(204);
     await auth(api().get(path)).expect(404);
+    expect(
+      (await auth(api().get(otherPath), b).expect(200)).body,
+    ).toMatchObject({
+      title: draft.title,
+      revision: 1,
+      items: [{ materialId: fixture, position: 0 }],
+    });
+    expect(
+      (
+        await auth(api().post(route + '/collections/query'), b)
+          .send(query)
+          .expect(200)
+      ).body,
+    ).toMatchObject({ total: 1, items: [{ id: fixture, saved: true }] });
   });
 
   it('serializes path saves with unstar and catalog retirement, without reviving retired or removed bookmarks', async () => {
