@@ -15,7 +15,7 @@ export async function exerciseBrowser(root: string, send: Send) {
     process.env;
   const child = fork(
     'scripts/pilot-local-check.mjs',
-    ['--collections', root, '--connected'],
+    ['--collections', root, '--connected', '--returns'],
     {
       cwd: '../ui',
       execArgv: [],
@@ -30,10 +30,11 @@ export async function exerciseBrowser(root: string, send: Send) {
         ENABLE_ACCOUNTS: 'false',
         GATEWAY_URL: 'http://127.0.0.1:1',
       },
-      timeout: 220000,
+      timeout: 300000,
     },
   );
   const completed = new Set<number>();
+  const profiles = new Map<number, number>();
   child.on('message', (data: unknown) => {
     const { id, width, method, endpoint, body } = data as {
       id: number;
@@ -49,6 +50,7 @@ export async function exerciseBrowser(root: string, send: Send) {
       typeof body !== 'object' ||
       !body ||
       !(
+        (method === 'CHECKPOINT' && endpoint === '/me/profile') ||
         (method === 'POST' && endpoint === '/me/collections/query') ||
         (method === 'PUT' &&
           /^\/me\/collections\/(material|publicPath)\/[a-zA-Z0-9_-]{1,128}$/.test(
@@ -62,12 +64,19 @@ export async function exerciseBrowser(root: string, send: Send) {
     void send(width, method, endpoint, body)
       .then((result) => {
         if (!child.connected) return;
-        completed.add(width);
+        if (method === 'CHECKPOINT')
+          profiles.set(width, (profiles.get(width) ?? 0) + 1);
+        else completed.add(width);
         child.send({ id, ...result });
       })
       .catch(() => child.kill());
   });
   const [status] = (await once(child, 'exit')) as [number | null];
-  if (status !== 0 || completed.size !== 2)
+  if (
+    status !== 0 ||
+    completed.size !== 2 ||
+    profiles.get(390) !== 7 ||
+    profiles.get(1440) !== 7
+  )
     throw new Error('Connected collection rehearsal failed');
 }

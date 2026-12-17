@@ -8,7 +8,9 @@ import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
-import { Client } from 'pg';
+import { Client, Pool } from 'pg';
+import { evaluateCycle, type Ports } from '../src/account-lifecycle/worker';
+import { deadline, reminders } from '../src/account-lifecycle/lifecycle';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { CONFIRMATION_SINK } from '../src/my-learning/learner-profile.controller';
@@ -138,6 +140,10 @@ run('CILogon pilot with the restricted database login', () => {
       [fixture],
     );
     process.env.PILOT_CONFIRMATION_SINK = 'memory';
+    await boot();
+  });
+
+  async function boot() {
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(CilogonClientService)
       .useValue({
@@ -183,7 +189,7 @@ run('CILogon pilot with the restricted database login', () => {
     );
     app.useGlobalFilters(new HttpExceptionFilter());
     await app.init();
-  });
+  }
 
   afterAll(async () => {
     if (previousSink === undefined) delete process.env.PILOT_CONFIRMATION_SINK;
@@ -302,6 +308,8 @@ run('CILogon pilot with the restricted database login', () => {
     const pending = await start('withdrawn');
     try {
       await owner.query('UPDATE public.pilot_policy SET enabled=false');
+      await app.close();
+      await boot();
       await api()
         .get(prefix + '/me')
         .set('Cookie', session)
@@ -322,6 +330,12 @@ run('CILogon pilot with the restricted database login', () => {
       .set('Cookie', pending.binding)
       .expect(303)
       .expect('Location', '/account?status=denied');
+    await app.close();
+    await boot();
+    await api()
+      .get(prefix + '/me')
+      .set('Cookie', session)
+      .expect(401);
     await signIn('withdrawn');
   });
 
@@ -553,6 +567,130 @@ run('CILogon pilot with the restricted database login', () => {
     } finally {
       testContacts.delete(a);
       testContacts.delete(b);
+    }
+  });
+
+  async function agingLearner(code: string) {
+    const contact = code + '@example.test';
+    testContacts.set(code, contact);
+    const key = await signIn(code);
+    const route = prefix + '/me';
+    const auth = (r: request.Test, cookie = key) =>
+      r
+        .set('Origin', origin)
+        .set('Cookie', cookie)
+        .set(contextHeader, contexts.get(cookie)!);
+    const me = await auth(api().get(route)).expect(200);
+    const { id } = me.body as { id: string };
+    const info = () => auth(api().get(route + '/profile'));
+    await auth(api().patch(route + '/profile'))
+      .send({ revision: 0, displayName: 'Alex' })
+      .expect(200);
+    await owner.query(
+      'UPDATE learner_profiles SET cycle_start=NULL,cycle_generation=NULL WHERE user_id=$1',
+      [id],
+    );
+    expect((await info().expect(200)).body).toMatchObject({
+      inactivityDeadline: null,
+    });
+    const generation = randomUUID();
+    const began = new Date('2024-02-29T12:00:00Z');
+    await owner.query(
+      "UPDATE learner_profiles SET cycle_start=$1,cycle_generation=$2,additional_email='extra@example.test',verified_at=now() WHERE user_id=$3",
+      [began, generation, id],
+    );
+    const paths = route + '/learning-paths';
+    const created = await auth(api().post(paths))
+      .send({
+        operationId: randomUUID(),
+        collectionRevision: 0,
+        title: 'Keep this path',
+        items: [{ position: 0, materialId: fixture, source: 'library' }],
+      })
+      .expect(201);
+    expect((await info().expect(200)).body).toMatchObject({
+      inactivityDeadline: deadline(began).toISOString(),
+    });
+    const url = paths + '/' + (created.body as { id: string }).id;
+    return {
+      code,
+      id,
+      generation,
+      began,
+      info,
+      path: (cookie = key) => auth(api().get(url), cookie),
+    };
+  }
+
+  it('keeps the renewed learner and rolls back interrupted disposal before invalidating the old session', async () => {
+    const pool = new Pool({
+      host: '127.0.0.1',
+      port: Number(process.env.DB_PORT),
+      database: 'cilogon_pilot_test',
+      user: 'postgres',
+      password: 'local_pilot_owner',
+    });
+    const worker = await pool.connect();
+    const send = jest.fn(() => Promise.resolve('dispatched' as const));
+    const ports: Ports = {
+      controls: () =>
+        Promise.resolve({
+          dispatch: true,
+          disposal: true,
+          hold: false,
+          available: true,
+          originals: [],
+        }),
+      reserve: () => Promise.resolve(true),
+      confirm: () => Promise.resolve(),
+      key: Buffer.alloc(32, 1),
+      transport: { lookup: () => Promise.resolve('absent'), send },
+    };
+    const runCycle = (generation: string, date: Date) =>
+      evaluateCycle(worker, generation, ports, () => date);
+    try {
+      const a = await agingLearner('renew-user');
+      const b = await agingLearner('remove-user');
+      const due = deadline(a.began);
+      let returning = '';
+      for (const [i, date] of reminders(a.began).entries()) {
+        if (i === 2) {
+          returning = await signIn(a.code);
+          const renewed = (await owner.query(
+            'SELECT cycle_start,cycle_generation FROM learner_profiles WHERE user_id=$1',
+            [a.id],
+          )) as { rows: { cycle_start: Date; cycle_generation: string }[] };
+          const current = renewed.rows[0]!;
+          expect(current.cycle_generation).not.toEqual(a.generation);
+          expect((await a.info().expect(200)).body).toMatchObject({
+            inactivityDeadline: deadline(current.cycle_start).toISOString(),
+          });
+        }
+        expect((await runCycle(a.generation, date)).attempted).toBe(
+          i < 2 ? 2 : 0,
+        );
+        expect((await runCycle(b.generation, date)).attempted).toBe(2);
+      }
+      expect(send).toHaveBeenCalledTimes(12);
+      expect((await runCycle(a.generation, due)).disposed).toBe(0);
+      await failWrite('DELETE', 'users', () =>
+        expect(runCycle(b.generation, due)).rejects.toThrow('reconciliation'),
+      );
+      await b.path().expect(200);
+      expect((await runCycle(b.generation, due)).disposed).toBe(1);
+      expect((await runCycle(b.generation, due)).disposed).toBe(0);
+      await b.path().expect(401);
+      await b.info().expect(401);
+      await a.path(returning).expect(200);
+      expect(
+        await owner.query(
+          'SELECT user_id FROM bookmarks WHERE user_id=ANY($1::uuid[])',
+          [[a.id, b.id]],
+        ),
+      ).toMatchObject({ rows: [{ user_id: a.id }] });
+    } finally {
+      worker.release();
+      await pool.end();
     }
   });
 
@@ -1748,6 +1886,77 @@ run('CILogon pilot with the restricted database login', () => {
     },
   );
 
+  // Replay only the answers from the local browser, never a caller-provided user or URL.
+  function persistedCheckpoints() {
+    const states = new Map<
+      number,
+      { id: string; key: string; next: number; revision: number }
+    >();
+    return async (width: number, body: object) => {
+      const subject = 'restart-' + String(width);
+      const { index, preferences } = body as {
+        index: number;
+        preferences: unknown;
+      };
+      const path = prefix + '/me/profile';
+      const withSession = (r: request.Test, key: string) =>
+        r
+          .set('Origin', origin)
+          .set('Cookie', key)
+          .set(contextHeader, contexts.get(key)!);
+      const lookup = async (key: string) => {
+        const me = await withSession(api().get(prefix + '/me'), key).expect(
+          200,
+        );
+        return (me.body as { id: string }).id;
+      };
+      if (index === 0) {
+        expect(states.has(width)).toBe(false);
+        testContacts.set(subject, 'test@example.test');
+        const key = await signIn(subject);
+        const id = await lookup(key);
+        for (const previous of states.values())
+          expect(id).not.toBe(previous.id);
+        await owner.query(
+          "UPDATE learner_profiles SET display_name='Legacy-Name',preferences=$1 WHERE user_id=$2",
+          [{ topics: ['legacy-topic'] }, id],
+        );
+        states.set(width, { id, key, next: 0, revision: 0 });
+      }
+      const current = states.get(width)!;
+      expect(index).toBe(current.next);
+      if (index > 0) {
+        const change =
+          index === 1
+            ? { displayName: 'Taylor Kim' }
+            : { preferences, vocabularyVersion: 'pilot-1' };
+        await withSession(api().patch(path), current.key)
+          .send({ revision: current.revision, ...change })
+          .expect(200);
+      }
+      if (index === 5) testContacts.set(subject, 'new@example.test');
+      if (index === 6) testContacts.delete(subject);
+      const renewed = await signIn(subject);
+      expect(await lookup(renewed)).toBe(current.id);
+      const reply = await withSession(api().get(path), renewed).expect(200);
+      const profile = reply.body as {
+        revision: number;
+        previousChoices?: unknown[];
+      };
+      if (index < 2)
+        expect(profile.previousChoices).toEqual([
+          { group: 'topics', values: ['legacy-topic'] },
+        ]);
+      states.set(width, {
+        id: current.id,
+        key: renewed,
+        next: index + 1,
+        revision: profile.revision,
+      });
+      return { status: reply.status, body: profile };
+    };
+  }
+
   const catalogSnapshot = process.env.PILOT_CATALOG_TEST;
   if (catalogSnapshot) {
     it(
@@ -1803,14 +2012,50 @@ run('CILogon pilot with the restricted database login', () => {
             .expect(200);
         const paths = Array.from({ length: 11 }, () => randomUUID());
         try {
-          await owner.query(
-            "UPDATE catalog_snapshots SET status='RETIRED' WHERE id=$1",
-            [fixture],
-          );
-          await owner.query(
-            "UPDATE catalog_snapshots SET status='ACTIVE' WHERE id=$1",
-            [catalogSnapshot],
-          );
+          const code = 'during-catalog-refresh';
+          const reached = latch(),
+            resume = latch();
+          pauseExchange = { code, reached, resume };
+          const login = signIn(code);
+          try {
+            await Promise.race([
+              reached.wait,
+              login.then(() => {
+                throw new Error('Exchange did not pause');
+              }),
+            ]);
+            await owner.query('BEGIN');
+            try {
+              await owner.query(
+                "UPDATE catalog_snapshots SET status='RETIRED' WHERE id=$1",
+                [fixture],
+              );
+              await owner.query(
+                "UPDATE catalog_snapshots SET status='ACTIVE' WHERE id=$1",
+                [catalogSnapshot],
+              );
+              await owner.query('COMMIT');
+            } catch (error) {
+              await owner.query('ROLLBACK');
+              throw error;
+            }
+          } finally {
+            resume.release();
+            pauseExchange = undefined;
+          }
+          const first = await login;
+          const resumed = await signIn(code);
+          const account = async (key: string) => {
+            const res = await auth(api().get(route), key).expect(200);
+            return (res.body as { id: string }).id;
+          };
+          expect(await account(first)).toBe(await account(resumed));
+          expect(
+            await owner.query(
+              'SELECT i.user_id FROM auth_identities i JOIN learner_profiles p ON i.user_id=p.user_id WHERE i.subject=$1',
+              [identity + '/' + code],
+            ),
+          ).toMatchObject({ rows: [{ user_id: await account(first) }] });
           await owner.query(
             "INSERT INTO curated_learning_paths (id,title,is_published) SELECT id,'Pilot '||id::text,true FROM unnest($1::uuid[]) id",
             [paths],
@@ -1823,9 +2068,11 @@ run('CILogon pilot with the restricted database login', () => {
               await auth(api().patch(route + '/profile'), key)
                 .send({ revision: 0, displayName: 'Casey' })
                 .expect(200);
+            const checkpoint = persistedCheckpoints();
             await exerciseBrowser(
               browserRoot,
               async (width, method, endpoint, body) => {
+                if (method === 'CHECKPOINT') return checkpoint(width, body);
                 const url = prefix + endpoint;
                 const response = await auth(
                   method === 'PUT' ? api().put(url) : api().post(url),
@@ -1914,7 +2161,7 @@ run('CILogon pilot with the restricted database login', () => {
           );
         }
       },
-      process.env.PILOT_COLLECTION_BROWSER ? 300000 : 120000,
+      process.env.PILOT_COLLECTION_BROWSER ? 360000 : 120000,
     );
   }
 });

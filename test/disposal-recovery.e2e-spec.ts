@@ -32,27 +32,47 @@ suite('local disposal and renewal rehearsal', () => {
   });
   it('rechecks replacements per milestone and purges only closed history at day 30', () =>
     replacementRehearsal(db));
-  it.each(['rejected', 'unknown', 'renewed', 'missed', 'rollback'])(
-    'protects independent data after %s',
-    (scenario) => rehearse(db, scenario),
+  it.each([
+    'accepted',
+    'partial',
+    'rejected',
+    'dispatched',
+    'unknown',
+    'renewed',
+    'missed',
+    'rollback',
+    'same',
+    'secondary',
+    'neither',
+    'unavailable',
+    'hold',
+    'paused',
+  ])('protects independent data after %s', (scenario) =>
+    rehearse(db, scenario),
   );
 });
 function fixtures(scenario: string) {
-  const send = jest.fn((_key: string, address: string) =>
-    Promise.resolve(
-      scenario === 'unknown' && address === 'b@example.test'
-        ? ('unknown' as const)
-        : ('rejected' as const),
-    ),
-  );
+  const send = jest.fn((_key: string, address: string) => {
+    if (scenario === 'unknown' && address === 'b@example.test')
+      return Promise.resolve('unknown' as const);
+    if (scenario === 'dispatched')
+      return Promise.resolve('dispatched' as const);
+    if (
+      scenario === 'accepted' ||
+      (scenario === 'partial' && address === 'a@example.test')
+    )
+      return Promise.resolve('accepted' as const);
+    return Promise.resolve('rejected' as const);
+  });
   let enabled = true;
+  let atDeadline = false;
   const ports = {
     controls: () =>
       Promise.resolve({
         dispatch: enabled,
-        disposal: enabled,
-        hold: false,
-        available: true,
+        disposal: enabled && !(atDeadline && scenario === 'paused'),
+        hold: atDeadline && scenario === 'hold',
+        available: !(atDeadline && scenario === 'unavailable'),
         originals: [],
       }),
     reserve: () => Promise.resolve(true),
@@ -64,21 +84,58 @@ function fixtures(scenario: string) {
   return {
     ports,
     send,
+    reachDeadline: () => {
+      atDeadline = true;
+    },
     stop: () => {
       enabled = false;
     },
   };
+}
+async function assertSchedule(
+  start: Date,
+  scenario: string,
+  send: ReturnType<typeof fixtures>['send'],
+  run: (date: Date) => ReturnType<typeof evaluateCycle>,
+) {
+  const times = reminders(start);
+  expect(times.map((d) => d.toISOString())).toEqual(
+    ['2025-01-29', '2025-02-21', '2025-02-26', '2025-02-27'].map(
+      (day) => day + 'T12:00:00.000Z',
+    ),
+  );
+  for (const date of times) {
+    if (scenario === 'missed' && date === times[0]) continue;
+    const before = send.mock.calls.length;
+    expect((await run(date)).disposed).toBe(0);
+    if (scenario !== 'unknown') {
+      const addresses =
+        scenario === 'neither'
+          ? []
+          : scenario === 'secondary'
+            ? ['b@example.test']
+            : scenario === 'same'
+              ? ['a@example.test']
+              : ['a@example.test', 'b@example.test'];
+      expect(
+        send.mock.calls.slice(before).map(([, address]) => address),
+      ).toEqual(addresses);
+      expect((await run(date)).attempted).toBe(0);
+      expect(send).toHaveBeenCalledTimes(before + addresses.length);
+    }
+  }
+  expect((await run(new Date(deadline(start).getTime() - 1))).disposed).toBe(0);
 }
 async function rehearse(db: InstanceType<typeof Pool>, scenario: string) {
   const owner = randomUUID(),
     generation = randomUUID(),
     start = new Date('2024-02-29T12:00:00Z');
   const client = await db.connect();
-  const { send, ports, stop } = fixtures(scenario);
+  const { send, ports, stop, reachDeadline } = fixtures(scenario);
   const counts = async () =>
     (
       await client.query(
-        'SELECT (SELECT count(*) FROM training_materials) materials,(SELECT count(*) FROM bug_reports) bugs,(SELECT count(*) FROM users WHERE id<>$1) others',
+        'SELECT (SELECT count(*) FROM training_materials) materials,(SELECT count(*) FROM bug_reports) bugs, (SELECT count(*) FROM site_feedback) feedback, (SELECT count(*) FROM curated_learning_paths) paths,(SELECT count(*) FROM users WHERE id<>$1) others',
         [owner],
       )
     ).rows;
@@ -87,12 +144,18 @@ async function rehearse(db: InstanceType<typeof Pool>, scenario: string) {
   try {
     const baseline = await counts();
     await seed(client, owner, generation, start);
-    const times = reminders(start);
-    for (const date of times) {
-      if (scenario === 'missed' && date === times[0]) continue;
-      await run(date);
-      await run(date);
-    }
+    if (scenario === 'same')
+      await client.query(
+        'UPDATE learner_profiles SET additional_email=email WHERE user_id=$1',
+        [owner],
+      );
+    if (scenario === 'secondary' || scenario === 'neither')
+      await client.query(
+        'UPDATE learner_profiles SET email=NULL,verified_at=CASE WHEN $2 THEN NULL ELSE verified_at END WHERE user_id=$1',
+        [owner, scenario === 'neither'],
+      );
+    await assertSchedule(start, scenario, send, run);
+    reachDeadline();
     if (scenario === 'renewed')
       await client.query(
         'UPDATE learner_profiles SET cycle_generation=gen_random_uuid(),cycle_start=now() WHERE user_id=$1',
@@ -107,35 +170,27 @@ async function rehearse(db: InstanceType<typeof Pool>, scenario: string) {
       stop();
     }
     const result = await run(deadline(start));
-    const gone = scenario === 'rejected';
+    const gone = [
+      'accepted',
+      'rejected',
+      'dispatched',
+      'partial',
+      'secondary',
+      'same',
+    ].includes(scenario);
+    const required = ['same', 'secondary'].includes(scenario) ? 4 : 8;
     expect(result.disposed).toBe(Number(gone));
-    if (gone) expect(send).toHaveBeenCalledTimes(8);
+    if (gone) {
+      expect(send).toHaveBeenCalledTimes(required);
+      expect((await run(deadline(start))).disposed).toBe(0);
+    }
     expect(
       (await client.query('SELECT id FROM users WHERE id=$1', [owner]))
         .rowCount,
     ).toBe(gone ? 0 : 1);
     expect(await counts()).toEqual(baseline);
-    if (scenario === 'renewed' || gone) {
-      expect(
-        (
-          await client.query(
-            'SELECT 1 FROM notice_attempts WHERE generation=$1 AND closed_at IS NOT NULL',
-            [generation],
-          )
-        ).rowCount,
-      ).toBe(8);
-      if (gone) {
-        await maintainHistory(client);
-        expect(
-          (
-            await client.query(
-              'SELECT 1 FROM notice_attempts WHERE generation=$1',
-              [generation],
-            )
-          ).rowCount,
-        ).toBe(0);
-      }
-    }
+    if (scenario === 'renewed' || gone)
+      await checkHistory(client, generation, required, gone);
   } finally {
     for (const table of ['notice_attempts', 'disposal_exclusions'])
       await client.query(`DELETE FROM ${table} WHERE generation=$1`, [
@@ -144,6 +199,32 @@ async function rehearse(db: InstanceType<typeof Pool>, scenario: string) {
     await client.query('DELETE FROM auth_identities WHERE user_id=$1', [owner]);
     await client.query('DELETE FROM users WHERE id=$1', [owner]);
     client.release();
+  }
+}
+async function checkHistory(
+  client: PoolClient,
+  generation: string,
+  required: number,
+  gone: boolean,
+) {
+  expect(
+    (
+      await client.query(
+        'SELECT 1 FROM notice_attempts WHERE generation=$1 AND closed_at IS NOT NULL',
+        [generation],
+      )
+    ).rowCount,
+  ).toBe(required);
+  if (gone) {
+    await maintainHistory(client);
+    expect(
+      (
+        await client.query(
+          'SELECT 1 FROM notice_attempts WHERE generation=$1',
+          [generation],
+        )
+      ).rowCount,
+    ).toBe(0);
   }
 }
 async function seed(
