@@ -13,6 +13,7 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { CONFIRMATION_SINK } from '../src/my-learning/learner-profile.controller';
 import type { ConfirmationInbox } from '../src/my-learning/confirmation-sink';
+import { exerciseBrowser } from './fixtures/collection-browser';
 import { pilotProxy } from './fixtures/pilot-https';
 import { AppModule } from '../src/app.module';
 import { AccountsRepository } from '../src/auth/pilot/accounts.repository';
@@ -1749,142 +1750,171 @@ run('CILogon pilot with the restricted database login', () => {
 
   const catalogSnapshot = process.env.PILOT_CATALOG_TEST;
   if (catalogSnapshot) {
-    it('walks an entire validated candidate with owner-specific bookmarks, search, counts and public path saves', async () => {
-      expect(catalogSnapshot).toMatch(
-        /^snapshot-v3-\d{8}T\d{6}Z-[a-f0-9]{12}$/,
-      );
-      const all = (await owner.query(
-        'SELECT id,title FROM training_materials WHERE snapshot_id=$1',
-        [catalogSnapshot],
-      )) as { rows: { id: string; title: string }[] };
-      const ordered = all.rows
-        .sort(
-          (a, b) =>
-            a.title.localeCompare(b.title, 'en') ||
-            a.id.localeCompare(b.id, 'en'),
-        )
-        .map((v) => v.id);
-      expect(ordered.length).toBeGreaterThan(11);
-      const staged = await owner.query(
-        'SELECT status FROM catalog_snapshots WHERE id=$1',
-        [catalogSnapshot],
-      );
-      expect(staged).toMatchObject({ rows: [{ status: 'VALIDATED' }] });
-      const a = await signIn('candidate-owner');
-      const b = await signIn('candidate-other');
-      const route = prefix + '/me';
-      const auth = (r: request.Test, c = a) =>
-        r
-          .set('Cookie', c)
-          .set(contextHeader, contexts.get(c)!)
-          .set('Origin', origin);
-      for (const c of [a, b])
-        await auth(api().patch(route + '/profile'), c)
-          .send({ revision: 0, displayName: 'Alex' })
-          .expect(200);
-      const list = async (input: Record<string, unknown>, c = a) =>
-        (
-          await auth(api().post(route + '/collections/query'), c)
-            .send({ kind: 'material', view: 'discover', page: 1, ...input })
-            .expect(200)
-        ).body as {
-          total: number;
-          items: { id: string; saved: boolean }[];
-          range: number[];
-          page: number;
-          revision: number;
-        };
-      const put = (kind: string, id: string, revision: number, c = a) =>
-        auth(api().put(route + '/collections/' + kind + '/' + id), c)
-          .send({ revision, saved: true })
-          .expect(200);
-      const paths = Array.from({ length: 11 }, () => randomUUID());
-      try {
-        await owner.query(
-          "UPDATE catalog_snapshots SET status='RETIRED' WHERE id=$1",
-          [fixture],
+    it(
+      'walks an entire validated candidate with owner-specific bookmarks, search, counts and public path saves',
+      async () => {
+        expect(catalogSnapshot).toMatch(
+          /^snapshot-v3-\d{8}T\d{6}Z-[a-f0-9]{12}$/,
         );
-        await owner.query(
-          "UPDATE catalog_snapshots SET status='ACTIVE' WHERE id=$1",
+        const all = (await owner.query(
+          'SELECT id,title FROM training_materials WHERE snapshot_id=$1',
+          [catalogSnapshot],
+        )) as { rows: { id: string; title: string }[] };
+        const ordered = all.rows
+          .sort(
+            (a, b) =>
+              a.title.localeCompare(b.title, 'en') ||
+              a.id.localeCompare(b.id, 'en'),
+          )
+          .map((v) => v.id);
+        expect(ordered.length).toBeGreaterThan(11);
+        const staged = await owner.query(
+          'SELECT status FROM catalog_snapshots WHERE id=$1',
           [catalogSnapshot],
         );
-        await owner.query(
-          "INSERT INTO curated_learning_paths (id,title,is_published) SELECT id,'Pilot '||id::text,true FROM unnest($1::uuid[]) id",
-          [paths],
-        );
-        let revision = 0;
-        for (const [kind, ids] of [
-          ['material', ordered.slice(0, 11)],
-          ['publicPath', paths],
-        ] as const) {
-          for (let count = 0; count <= 11; count++) {
-            if (count) await put(kind, ids[count - 1]!, revision++);
-            const first = await list({ kind, view: 'saved' });
-            expect(first.total).toBe(count);
-            expect(first.items.map((v) => v.id)).toEqual(
-              ids.slice(0, count).reverse().slice(0, 6),
+        expect(staged).toMatchObject({ rows: [{ status: 'VALIDATED' }] });
+        const a = await signIn('candidate-owner');
+        const b = await signIn('candidate-other');
+        const route = prefix + '/me';
+        const auth = (r: request.Test, c = a) =>
+          r
+            .set('Cookie', c)
+            .set(contextHeader, contexts.get(c)!)
+            .set('Origin', origin);
+        for (const c of [a, b])
+          await auth(api().patch(route + '/profile'), c)
+            .send({ revision: 0, displayName: 'Alex' })
+            .expect(200);
+        const list = async (input: Record<string, unknown>, c = a) =>
+          (
+            await auth(api().post(route + '/collections/query'), c)
+              .send({ kind: 'material', view: 'discover', page: 1, ...input })
+              .expect(200)
+          ).body as {
+            total: number;
+            items: { id: string; saved: boolean }[];
+            range: number[];
+            page: number;
+            revision: number;
+          };
+        const put = (kind: string, id: string, revision: number, c = a) =>
+          auth(api().put(route + '/collections/' + kind + '/' + id), c)
+            .send({ revision, saved: true })
+            .expect(200);
+        const paths = Array.from({ length: 11 }, () => randomUUID());
+        try {
+          await owner.query(
+            "UPDATE catalog_snapshots SET status='RETIRED' WHERE id=$1",
+            [fixture],
+          );
+          await owner.query(
+            "UPDATE catalog_snapshots SET status='ACTIVE' WHERE id=$1",
+            [catalogSnapshot],
+          );
+          await owner.query(
+            "INSERT INTO curated_learning_paths (id,title,is_published) SELECT id,'Pilot '||id::text,true FROM unnest($1::uuid[]) id",
+            [paths],
+          );
+          const browserRoot = process.env.PILOT_COLLECTION_BROWSER;
+          if (browserRoot) {
+            const phone = await signIn('phone-reader'),
+              desktop = await signIn('desktop-reader');
+            for (const key of [phone, desktop])
+              await auth(api().patch(route + '/profile'), key)
+                .send({ revision: 0, displayName: 'Casey' })
+                .expect(200);
+            await exerciseBrowser(
+              browserRoot,
+              async (width, method, endpoint, body) => {
+                const url = prefix + endpoint;
+                const response = await auth(
+                  method === 'PUT' ? api().put(url) : api().post(url),
+                  width === 390 ? phone : desktop,
+                ).send(body);
+                return {
+                  status: response.status,
+                  body: response.body as unknown,
+                };
+              },
             );
-            if (count > 6)
-              expect(
-                (await list({ kind, view: 'saved', page: 2 })).items.map(
-                  (v) => v.id,
-                ),
-              ).toEqual(ids.slice(0, count - 6).reverse());
           }
-          expect((await list({ kind, view: 'saved' }, b)).total).toBe(0);
-        }
-        await put('publicPath', paths[0]!, 0, b);
-        expect(
-          (await list({ kind: 'publicPath', view: 'saved' }, b)).total,
-        ).toBe(1);
-        expect((await list({ kind: 'publicPath', view: 'saved' })).total).toBe(
-          11,
-        );
-        for (const includeSaved of [true, false]) {
-          const expected = includeSaved ? ordered : ordered.slice(11);
-          const seen: string[] = [];
-          for (let page = 1; seen.length < expected.length; page++) {
-            const result = await list({
-              page,
-              revision,
-              includeSaved,
-              snapshot: catalogSnapshot,
-            });
-            expect(result.total).toBe(expected.length);
-            expect(result.range).toEqual([
-              seen.length + 1,
-              Math.min(seen.length + 6, expected.length),
-            ]);
-            expect(result.items.length).toBeGreaterThan(0);
-            seen.push(...result.items.map((v) => v.id));
+          let revision = 0;
+          for (const [kind, ids] of [
+            ['material', ordered.slice(0, 11)],
+            ['publicPath', paths],
+          ] as const) {
+            for (let count = 0; count <= 11; count++) {
+              if (count) await put(kind, ids[count - 1]!, revision++);
+              const first = await list({ kind, view: 'saved' });
+              expect(first.total).toBe(count);
+              expect(first.items.map((v) => v.id)).toEqual(
+                ids.slice(0, count).reverse().slice(0, 6),
+              );
+              if (count > 6)
+                expect(
+                  (await list({ kind, view: 'saved', page: 2 })).items.map(
+                    (v) => v.id,
+                  ),
+                ).toEqual(ids.slice(0, count - 6).reverse());
+            }
+            expect((await list({ kind, view: 'saved' }, b)).total).toBe(0);
           }
-          expect(seen).toEqual(expected);
+          await put('publicPath', paths[0]!, 0, b);
+          expect(
+            (await list({ kind: 'publicPath', view: 'saved' }, b)).total,
+          ).toBe(1);
+          expect(
+            (await list({ kind: 'publicPath', view: 'saved' })).total,
+          ).toBe(11);
+          for (const includeSaved of [true, false]) {
+            const expected = includeSaved ? ordered : ordered.slice(11);
+            const seen: string[] = [];
+            for (let page = 1; seen.length < expected.length; page++) {
+              const result = await list({
+                page,
+                revision,
+                includeSaved,
+                snapshot: catalogSnapshot,
+              });
+              expect(result.total).toBe(expected.length);
+              expect(result.range).toEqual([
+                seen.length + 1,
+                Math.min(seen.length + 6, expected.length),
+              ]);
+              expect(result.items.length).toBeGreaterThan(0);
+              seen.push(...result.items.map((v) => v.id));
+            }
+            expect(seen).toEqual(expected);
+          }
+          const terms = await list({ terms: 'pYThON hpC', includeSaved: true });
+          expect(terms.total).toBeGreaterThan(0);
+          expect(
+            await list({ terms: 'HPC Python', includeSaved: true }),
+          ).toEqual(terms);
+          expect((await list({ terms: 'nomatchesinthiscatalog' })).total).toBe(
+            0,
+          );
+          const last = await list({ page: 99999 });
+          await put('material', last.items.at(-1)!.id, revision++);
+          const after = await list({ page: last.page, revision });
+          expect(after.page).toBe(Math.ceil((last.total - 1) / 6));
+          expect(after.total).toBe(last.total - 1);
+        } finally {
+          await owner.query(
+            "UPDATE catalog_snapshots SET status='VALIDATED' WHERE id=$1",
+            [catalogSnapshot],
+          );
+          await owner.query(
+            "UPDATE catalog_snapshots SET status='ACTIVE' WHERE id=$1",
+            [fixture],
+          );
+          await owner.query(
+            'UPDATE curated_learning_paths SET is_published=false WHERE id=ANY($1::uuid[])',
+            [paths],
+          );
         }
-        const terms = await list({ terms: 'pYThON hpC', includeSaved: true });
-        expect(terms.total).toBeGreaterThan(0);
-        expect(await list({ terms: 'HPC Python', includeSaved: true })).toEqual(
-          terms,
-        );
-        expect((await list({ terms: 'nomatchesinthiscatalog' })).total).toBe(0);
-        const last = await list({ page: 99999 });
-        await put('material', last.items.at(-1)!.id, revision++);
-        const after = await list({ page: last.page, revision });
-        expect(after.page).toBe(Math.ceil((last.total - 1) / 6));
-        expect(after.total).toBe(last.total - 1);
-      } finally {
-        await owner.query(
-          "UPDATE catalog_snapshots SET status='VALIDATED' WHERE id=$1",
-          [catalogSnapshot],
-        );
-        await owner.query(
-          "UPDATE catalog_snapshots SET status='ACTIVE' WHERE id=$1",
-          [fixture],
-        );
-        await owner.query(
-          'UPDATE curated_learning_paths SET is_published=false WHERE id=ANY($1::uuid[])',
-          [paths],
-        );
-      }
-    }, 120000);
+      },
+      process.env.PILOT_COLLECTION_BROWSER ? 300000 : 120000,
+    );
   }
 });
