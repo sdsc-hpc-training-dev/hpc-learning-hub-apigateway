@@ -1,84 +1,38 @@
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { ancestry, inventory } from './recovery-inventory';
 import { canRestore } from './recovery';
 
 type Evidence = { revision: string; digest: string };
-type Backup = {
-  original: Date;
-  affected: string[];
-  revision: string;
-  blocked: boolean;
-  excluded: string[];
-};
-type Owner = {
-  cycle_generation: string;
-  revision: number;
-  collection_revision: number;
-};
-async function owners(db: PoolClient) {
-  const { rows } = await db.query<Owner>(
-    'SELECT cycle_generation,revision,collection_revision FROM public.learner_profiles ORDER BY cycle_generation',
-  );
-  if (rows.some((row) => !row.cycle_generation))
-    throw new Error('Unresolved generation');
-  return rows;
-}
-
 // An authoritative post-backup inventory must be reconciled in isolation.
 // Reject drift instead of overwriting a newer generation, profile or collection.
 export async function inspectRestore(
   db: PoolClient,
   independent: PoolClient,
   backup: string,
-  latest: Owner[],
+  latest: PoolClient,
   now: Date,
 ): Promise<Evidence> {
-  const { rows } = await independent.query<Backup>(
-    `SELECT original,affected,revision,NOT inventory_complete OR unresolved OR dispatch OR disposal OR available
-       OR EXISTS (SELECT FROM public.exclusions WHERE NOT confirmed) AS blocked,
-       ARRAY(SELECT generation::text FROM public.exclusions ORDER BY generation) AS excluded
-       FROM public.backups CROSS JOIN public.gates WHERE id=$1 AND singleton AND current_database()='pilot_control_test'`,
-    [backup],
-  );
-  const point = rows[0];
-  if (!point || point.blocked)
-    throw new Error('Recovery inventory unavailable');
-  const state = await db.query<{ quarantined: boolean }>(
-    `SELECT current_database()='pilot_restore_test' AND NOT enabled
-      AND NOT EXISTS(SELECT FROM public.auth_sessions WHERE revoked_at IS NULL)
-      AND NOT EXISTS(SELECT FROM public.oidc_login_transactions)
-      AND NOT EXISTS(SELECT FROM public.learner_profiles WHERE proof_hash IS NOT NULL)
-      AND NOT EXISTS(SELECT FROM public.notice_attempts WHERE closed_at<=$1::timestamptz-interval '720 hours')
-      AS quarantined FROM public.pilot_policy WHERE singleton`,
-    [now],
-  );
-  if (!state.rows[0]?.quarantined) throw new Error('Restore not fenced');
-  const current = await owners(db);
+  const { point, lineage } = await ancestry(independent, backup);
+  const current = await inventory(db, now);
   const affected = new Set(point.affected);
   if (
     affected.size !== point.affected.length ||
-    current.length !== affected.size ||
-    current.some((row) => !affected.has(row.cycle_generation))
+    current.generations.length !== affected.size ||
+    current.generations.some((g) => !affected.has(g))
   )
     throw new Error('Restore inventory mismatch');
   if (
     !canRestore(
       now.getTime(),
       [point.original.getTime()],
-      current.map((r) => r.cycle_generation),
+      current.generations,
       new Set(point.excluded),
     )
   )
     throw new Error('Expired or excluded recovery point');
-  const inventory = (items: Owner[]) =>
-    JSON.stringify(
-      items.map((row) => [
-        row.cycle_generation,
-        row.revision,
-        row.collection_revision,
-      ]),
-    );
-  if (inventory(current) !== inventory(latest))
+  const authoritative = await inventory(latest, now, true);
+  if (current.digest !== authoritative.digest)
     throw new Error('Newer work not reconciled');
   const digest = createHash('sha256')
     .update(
@@ -86,7 +40,8 @@ export async function inspectRestore(
         backup,
         point.revision,
         point.original,
-        inventory(current),
+        lineage,
+        current.digest,
       ]),
     )
     .digest('hex');
@@ -98,7 +53,7 @@ export async function reviewComplete(
   restore: PoolClient,
   db: PoolClient,
   backup: string,
-  latest: Owner[],
+  latest: PoolClient,
   now: Date,
 ) {
   const evidence = await inspectRestore(restore, db, backup, latest, now);
@@ -125,6 +80,7 @@ export async function quarantine(db: PoolClient, now: Date) {
       'UPDATE public.auth_sessions SET revoked_at=clock_timestamp() WHERE revoked_at IS NULL',
     );
     await db.query('DELETE FROM public.oidc_login_transactions');
+    await db.query('DELETE FROM public.auth_challenges');
     await db.query(
       'UPDATE public.learner_profiles SET proof_hash=NULL,proof_issued_at=NULL WHERE proof_hash IS NOT NULL',
     );

@@ -30,6 +30,8 @@ suite('local disposal and renewal rehearsal', () => {
   it('uses separate restricted principals and reconciles uncertain transport before retry', async () => {
     await tickRehearsal(db);
   });
+  it('rechecks replacements per milestone and purges only closed history at day 30', () =>
+    replacementRehearsal(db));
   it.each(['rejected', 'unknown', 'renewed', 'missed', 'rollback'])(
     'protects independent data after %s',
     (scenario) => rehearse(db, scenario),
@@ -258,5 +260,69 @@ async function tickRehearsal(db: InstanceType<typeof Pool>) {
     client.release();
     await dispatch.end();
     await disposal.end();
+  }
+}
+async function replacementRehearsal(db: InstanceType<typeof Pool>) {
+  const client = await db.connect();
+  const owner = randomUUID(),
+    generation = randomUUID(),
+    start = new Date('2024-02-29T12:00:00Z');
+  const { send, ports } = fixtures('rejected');
+  const dates = reminders(start);
+  const run = (index: number) =>
+    evaluateCycle(client, generation, ports, () => dates.at(index)!);
+  const count = async () =>
+    (
+      await client.query('SELECT 1 FROM notice_attempts WHERE generation=$1', [
+        generation,
+      ])
+    ).rowCount;
+  try {
+    await seed(client, owner, generation, start);
+    await run(0);
+    await client.query(
+      "UPDATE learner_profiles SET additional_email='c@example.test',verified_at=NULL,address_version=address_version+1 WHERE user_id=$1",
+      [owner],
+    );
+    await run(1);
+    await client.query(
+      'UPDATE learner_profiles SET verified_at=now() WHERE user_id=$1',
+      [owner],
+    );
+    await run(2);
+    expect(send.mock.calls.map(([, address]) => address)).toEqual([
+      'a@example.test',
+      'b@example.test',
+      'a@example.test',
+      'a@example.test',
+      'c@example.test',
+    ]);
+    await maintainHistory(client);
+    expect(await count()).toBe(5);
+    await client.query(
+      'UPDATE learner_profiles SET cycle_generation=gen_random_uuid(),cycle_start=now() WHERE user_id=$1',
+      [owner],
+    );
+    await run(3);
+    expect(send).toHaveBeenCalledTimes(5);
+    await client.query(
+      "UPDATE notice_attempts SET closed_at=clock_timestamp()-interval '720 hours'+interval '1 minute' WHERE generation=$1 AND closed_at IS NOT NULL",
+      [generation],
+    );
+    await maintainHistory(client);
+    expect(await count()).toBe(5);
+    await client.query(
+      "UPDATE notice_attempts SET closed_at=clock_timestamp()-interval '720 hours' WHERE generation=$1 AND closed_at IS NOT NULL",
+      [generation],
+    );
+    await maintainHistory(client);
+    expect(await count()).toBe(0);
+  } finally {
+    await client.query('DELETE FROM notice_attempts WHERE generation=$1', [
+      generation,
+    ]);
+    await client.query('DELETE FROM auth_identities WHERE user_id=$1', [owner]);
+    await client.query('DELETE FROM users WHERE id=$1', [owner]);
+    client.release();
   }
 }

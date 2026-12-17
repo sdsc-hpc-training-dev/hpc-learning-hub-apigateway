@@ -21,7 +21,10 @@ CREATE TABLE holds(
 );
 CREATE TABLE backups(
   id uuid PRIMARY KEY, original timestamptz NOT NULL,
-  parent uuid REFERENCES backups(id), affected uuid[] NOT NULL CHECK(array_position(affected,NULL) IS NULL)
+  root_copy boolean NOT NULL,
+  parents uuid[] NOT NULL DEFAULT '{}' CHECK(array_position(parents,NULL) IS NULL),
+  affected uuid[] NOT NULL CHECK(array_position(affected,NULL) IS NULL),
+  CHECK (root_copy = (cardinality(parents)=0))
 );
 CREATE TABLE exclusions(
   generation uuid PRIMARY KEY, expires timestamptz NOT NULL, confirmed boolean NOT NULL DEFAULT false
@@ -42,10 +45,21 @@ CREATE TRIGGER hold_changed AFTER INSERT ON holds FOR EACH STATEMENT EXECUTE FUN
 CREATE TRIGGER backup_changed AFTER INSERT OR UPDATE OR DELETE ON backups FOR EACH STATEMENT EXECUTE FUNCTION bump_review();
 CREATE TRIGGER exclusion_changed AFTER INSERT OR UPDATE OR DELETE ON exclusions FOR EACH STATEMENT EXECUTE FUNCTION bump_review();
 CREATE FUNCTION inherit_expiry() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE source public.backups;
 BEGIN
-  IF NEW.parent IS NOT NULL THEN
-    SELECT original,affected INTO STRICT NEW.original,NEW.affected FROM public.backups WHERE id=NEW.parent;
+  IF NOT NEW.root_copy THEN
+    IF cardinality(NEW.parents)=0 OR cardinality(NEW.parents) <>
+      (SELECT count(*) FROM public.backups WHERE id=ANY(NEW.parents))
+    THEN RAISE EXCEPTION 'Incomplete or duplicate backup parents'; END IF;
+    SELECT * INTO STRICT source FROM public.backups WHERE id=NEW.parents[1];
+    IF EXISTS(SELECT FROM public.backups WHERE id=ANY(NEW.parents)
+              AND (original<>source.original OR affected<>source.affected))
+    THEN RAISE EXCEPTION 'Mixed backup lineage'; END IF;
+    NEW.original:=source.original;
+    NEW.affected:=source.affected;
   END IF;
+  IF cardinality(NEW.affected)<>(SELECT count(DISTINCT g) FROM unnest(NEW.affected) AS g)
+  THEN RAISE EXCEPTION 'Duplicate affected generation'; END IF;
   IF EXISTS(SELECT FROM public.exclusions WHERE generation=ANY(NEW.affected)) THEN
     RAISE EXCEPTION 'Resolve excluded or pending generations before registering a backup';
   END IF;
