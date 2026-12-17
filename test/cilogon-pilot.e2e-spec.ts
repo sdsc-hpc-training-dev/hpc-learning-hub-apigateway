@@ -755,6 +755,110 @@ run('CILogon pilot with the restricted database login', () => {
     await auth(api().get(path)).expect(404);
   });
 
+  it('serializes path saves with unstar and catalog retirement, without reviving retired or removed bookmarks', async () => {
+    const sessionCookie = await signIn('path-race');
+    const route = prefix + '/me';
+    const paths = route + '/learning-paths';
+    const auth = (r: request.Test) =>
+      r
+        .set('Cookie', sessionCookie)
+        .set('Origin', origin)
+        .set(contextHeader, contexts.get(sessionCookie)!);
+    await auth(api().patch(route + '/profile'))
+      .send({ displayName: 'Taylor', revision: 0 })
+      .expect(200);
+    const target = route + '/collections/material/' + fixture;
+    await auth(api().put(target))
+      .send({ saved: true, revision: 0 })
+      .expect(200);
+    const draft = {
+      title: 'Training',
+      operationId: randomUUID(),
+      collectionRevision: 1,
+      items: [{ materialId: fixture, position: 0, source: 'bookmarks' }],
+    };
+    const [create, unstar] = await Promise.all([
+      auth(api().post(paths)).send(draft),
+      auth(api().put(target)).send({ saved: false, revision: 1 }),
+    ]);
+    expect([
+      [201, 409],
+      [409, 200],
+    ]).toContainEqual([create.status, unstar.status]);
+    // Even if the removal won, exercise the existing-path branch below.
+    const created =
+      create.status === 201
+        ? create
+        : await auth(api().post(paths))
+            .send({
+              ...draft,
+              operationId: randomUUID(),
+              collectionRevision: 2,
+              items: [{ materialId: fixture, position: 0, source: 'library' }],
+            })
+            .expect(201);
+    const prior = unstar.status === 409 ? 2 : 3;
+    await auth(api().put(target))
+      .send({ saved: false, revision: prior })
+      .expect(200);
+    const revision = prior + 1;
+    await auth(api().get(route + '/bookmarks')).expect(200, []);
+    const next = {
+      ...draft,
+      operationId: randomUUID(),
+      collectionRevision: revision,
+      items: [{ materialId: fixture, position: 0, source: 'library' }],
+    };
+    const before = await auth(api().get(paths)).expect(200);
+    await owner.query('BEGIN');
+    let released = false;
+    try {
+      await owner.query('SELECT pg_advisory_xact_lock(713318392101)');
+      const pending = auth(api().post(paths))
+        .send(next)
+        .then((response) => response.status);
+      let waiting = false;
+      for (let n = 0; n < 100 && !waiting; n++) {
+        const locks = (await owner.query(
+          'SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)) AND datname=current_database()',
+        )) as { rows: unknown[] };
+        waiting = locks.rows.length > 0;
+        if (!waiting) await setTimeout(15);
+      }
+      await owner.query(
+        "UPDATE catalog_snapshots SET status='RETIRED' WHERE id=$1",
+        [fixture],
+      );
+      await owner.query('COMMIT');
+      released = true;
+      expect(await pending).toBe(400);
+      expect(waiting).toBe(true);
+      await auth(api().get(route + '/bookmarks')).expect(200, []);
+      const list = await auth(api().get(paths)).expect(200);
+      expect(list.body).toHaveLength((before.body as unknown[]).length);
+      const id = (created.body as { id: string }).id;
+      const existing = paths + '/' + id;
+      const edited = await auth(api().patch(existing))
+        .send({
+          operationId: randomUUID(),
+          collectionRevision: revision,
+          revision: 1,
+          title: 'New title',
+        })
+        .expect(200);
+      expect((edited.body as { items: unknown[] }).items).toEqual([
+        { materialId: fixture, position: 0 },
+      ]);
+      await auth(api().get(route + '/bookmarks')).expect(200, []);
+    } finally {
+      if (!released) await owner.query('ROLLBACK');
+      await owner.query(
+        "UPDATE catalog_snapshots SET status='ACTIVE' WHERE id=$1",
+        [fixture],
+      );
+    }
+  });
+
   async function session(sessionCookie: string) {
     const result = (await owner.query(
       `
